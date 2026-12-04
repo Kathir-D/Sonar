@@ -78,6 +78,84 @@ private func duckedController(
     #expect(!fake.calls.contains("pause"), "Sonar fought the outside play")
 }
 
+@Test func manualResumeWhileVideoIsStillLoudDoesNotReDuckUntilQuiet() {
+    let fake = FakeSpotifyControl()
+    let log = EngineEventLog()
+    let poll = RecordingPoll()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    let controller = AutoPauseController(poll: poll, tap: nil, adapter: adapter(fake, .instant))
+    controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
+    controller.reconcileInterval = 0
+    controller.onEvent = { log.record($0) }
+
+    // Initial loud tick ducks Spotify.
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+    #expect(fake.state == .paused)
+
+    // User manually resumes Spotify while the video is still loud.
+    fake.state = .playing
+    fake.resetCalls()
+    controller.tick()
+    #expect(log.events.contains(.relinquished(.manuallyResumed)), "got \(log.events)")
+    #expect(!controller.adapter.isOwned)
+    #expect(!fake.calls.contains("pause"), "Sonar re-ducked immediately after manual resume")
+
+    // Additional loud ticks in the same episode must still leave Spotify playing.
+    controller.tick()
+    controller.tick()
+    #expect(!controller.adapter.isOwned)
+    #expect(!fake.calls.contains("pause"), "Sonar fought the user on subsequent loud ticks")
+    #expect(fake.state == .playing)
+
+    // Video goes quiet: suppression clears (and Sonar does not touch Spotify).
+    poll.signal = AudioSignal(isActive: false, rms: nil)
+    controller.tick()
+    #expect(fake.state == .playing)
+
+    // A new loud episode should duck Spotify again.
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+    #expect(fake.state == .paused)
+}
+
+@Test func manualVolumeChangeWhileLoudDoesNotReDuckUntilQuiet() {
+    let fake = FakeSpotifyControl()
+    let log = EngineEventLog()
+    let poll = RecordingPoll()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    let controller = AutoPauseController(poll: poll, tap: nil, adapter: adapter(fake, .muteOnly))
+    controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
+    controller.reconcileInterval = 0
+    controller.onEvent = { log.record($0) }
+
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+    #expect(fake.currentVolume == 0)
+
+    // User raises volume while the video is still loud.
+    fake.currentVolume = 45
+    fake.resetCalls()
+    controller.tick()
+    #expect(log.events.contains(.relinquished(.volumeChangedByUser)), "got \(log.events)")
+    #expect(!controller.adapter.isOwned)
+    #expect(fake.volumesSet.isEmpty, "Sonar re-muted after manual volume change")
+    #expect(fake.currentVolume == 45)
+
+    // Subsequent loud ticks stay suppressed until quiet.
+    controller.tick()
+    #expect(fake.volumesSet.isEmpty)
+    #expect(fake.currentVolume == 45)
+
+    poll.signal = AudioSignal(isActive: false, rms: nil)
+    controller.tick()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+    #expect(fake.currentVolume == 0)
+}
+
 @Test func anExternalPauseBeforeADuckIsNeverResumed() {
     // trak pauses, then a notification chimes: Sonar must not take ownership
     // of a pause it did not make, so the following quiet starts nothing.
