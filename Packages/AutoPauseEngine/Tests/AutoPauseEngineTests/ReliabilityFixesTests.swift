@@ -215,3 +215,24 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     #expect(spotify.playerState() == .playing)
     #expect(spotify.volume() == 80, "the restore was superseded by its own retries")
 }
+
+// MARK: - Council round 2
+
+@Test func aSwitchFromPollToTapMidEpisodeDoesNotSkipTheResumeDelay() {
+    // Poll was the loud one; the tap's last loud sample is minutes old. That
+    // old timestamp must not count as the start of this quiet streak.
+    var fusion = FusionState(activeDuration: 0.5, quietDuration: 1.0)
+    let longAgo = at(-300)
+    #expect(fusion.evaluate(poll: AudioSignal(isActive: true), tap: nil, now: at(0)) == .hold)
+    #expect(fusion.evaluate(poll: AudioSignal(isActive: true), tap: nil, now: at(0.5)) == .candidate(source: "poll"))
+    let tapQuiet = AudioSignal(isActive: false, rms: 0, at: at(0.625), lastLoudAt: longAgo)
+    #expect(fusion.evaluate(poll: nil, tap: tapQuiet, now: at(0.625)) == .hold)
+    #expect(fusion.quietStreakStart == at(0.625))
+}
+
+@Test func neverAskedIsNotReportedAsRefused() {
+    SpotifyAutomationEvidence.recordFailure(code: -1744)
+    #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
+    SpotifyAutomationEvidence.recordSuccess()
+    #expect(SpotifyAutomationEvidence.verdict == .granted)
+}

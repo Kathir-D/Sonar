@@ -203,6 +203,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // keeps the token doing its real job: a duck that arrives while a
         // *restore* is running is a new action and must supersede it.
         if !duckInProgress { nextGeneration() }
+        // A duck ends any coalescing: the next restore() is a new action and
+        // must be dispatched (the one-shot restore when Auto-Pause is switched
+        // off has no next tick to retry it).
+        lock.lock()
+        _restoreQueued = false
+        lock.unlock()
         // autoreleasepool: the AppleEvent round trip returns autoreleased
         // descriptors and this queue is a GCD worker thread.
         queue.async { [weak self] in
@@ -589,6 +595,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         }
         switch mode {
         case .fadeAndPause:
+            // A duck that arrived while this restore was reading state wins
+            // outright: Spotify is still paused and still ours, so do nothing
+            // and let the duck find it owned. Pressing play first and handing
+            // over made the duck's probe race Spotify's own lag and could put
+            // the full volume back for a moment while the other app was loud.
+            guard generation == currentGeneration() else { return }
             setRestoreInProgress(true)
             defer { setRestoreInProgress(false) }
             control.play()

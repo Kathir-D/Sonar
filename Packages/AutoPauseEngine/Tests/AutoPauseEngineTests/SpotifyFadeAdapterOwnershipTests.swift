@@ -816,11 +816,11 @@ private func fadeAdapter(
     #expect(fake.state == .playing, "a superseded duck must not pause playback")
 }
 
-@Test func aSupersededRestorePlaysButDoesNotFadeTheVolumeBack() {
-    // Restore path: `play` is issued before the generation is re-checked, so a
-    // supersede in that window must still play (the user is owed playback
-    // after a quiet streak) but must not start a stale fade-in that would
-    // fight whatever the new operation does next.
+@Test func aRestoreSupersededBeforePlayLeavesTheDuckInCharge() {
+    // Restore path: the generation is checked before `play`. A duck that
+    // supersedes the restore while it is still reading Spotify's state takes
+    // over a player that is still paused and still ours, so the restore must
+    // neither press play nor start a stale fade-in.
     let fake = FakeSpotifyControl()
     let log = AdapterEventLog()
     let adapter = fadeAdapter(fake, out: 0, back: 0.3)
@@ -845,21 +845,18 @@ private func fadeAdapter(
     fake.rereadHook = nil
 
     #expect(superseded, "the hook must have run inside the restore")
-    #expect(fake.calls.contains("play"), "the resume itself must not be cancelled")
+    // The hook fires on the restore's state read, before `play`. A duck that
+    // arrives then wins outright: no play, ownership kept, Spotify stays
+    // paused, and the rival duck finds it owned and does nothing.
+    #expect(!fake.calls.contains("play"), "a restore superseded before play must not press play")
     #expect(!log.events.contains(.restored), "a superseded restore must not report .restored")
-
-    // The superseded restore hands over to the rival duck instead of keeping
-    // a stale ownership of a player that is playing again (which used to make
-    // every later duck a no-op and strand the volume wherever it was). The
-    // rival duck therefore really ducks, and remembers the user's volume.
-    let deadline = Date().addingTimeInterval(3)
-    while Date() < deadline, !(adapter.isOwned && fake.state == .paused) {
-        Thread.sleep(forTimeInterval: 0.01)
-    }
+    Thread.sleep(forTimeInterval: 0.2) // let the queued rival duck run
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
-    #expect(log.events.contains(.ducked(source: "rival")))
+    #expect(fake.currentVolume == 0)
+    // The next quiet restores the user's volume as normal.
     adapter.restoreSync()
+    #expect(fake.state == .playing)
     #expect(fake.currentVolume == 70, "the next restore lands on the user's volume")
 }
 

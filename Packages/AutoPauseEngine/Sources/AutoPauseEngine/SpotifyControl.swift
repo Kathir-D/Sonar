@@ -189,15 +189,15 @@ public enum SpotifyAutomationEvidence {
     public enum Verdict: Sendable, Equatable {
         case granted
         case denied
+        /// -1744: never asked; the system can still show its prompt.
+        case needsConsent
         case unknown
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var lastSuccessAt: Date?
     nonisolated(unsafe) private static var lastDenialAt: Date?
-
-    /// errAEEventNotPermitted / errAEEventWouldRequireUserConsent.
-    private static let denialCodes: Set<Int> = [-1743, -1744]
+    nonisolated(unsafe) private static var lastDenialCode = 0
 
     public static func recordSuccess() {
         lock.lock()
@@ -205,10 +205,14 @@ public enum SpotifyAutomationEvidence {
         lock.unlock()
     }
 
+    /// errAEEventNotPermitted (-1743, refused) or
+    /// errAEEventWouldRequireUserConsent (-1744, never asked). Anything else
+    /// (timeouts, Spotify not running) says nothing about the grant.
     public static func recordFailure(code: Int) {
-        guard denialCodes.contains(code) else { return }
+        guard code == -1743 || code == -1744 else { return }
         lock.lock()
         lastDenialAt = Date()
+        lastDenialCode = code
         lock.unlock()
     }
 
@@ -219,8 +223,10 @@ public enum SpotifyAutomationEvidence {
         switch (lastSuccessAt, lastDenialAt) {
         case (nil, nil): return .unknown
         case (.some, nil): return .granted
-        case (nil, .some): return .denied
-        case let (.some(ok), .some(no)): return ok > no ? .granted : .denied
+        case (nil, .some): return lastDenialCode == -1744 ? .needsConsent : .denied
+        case let (.some(ok), .some(no)):
+            if ok > no { return .granted }
+            return lastDenialCode == -1744 ? .needsConsent : .denied
         }
     }
 

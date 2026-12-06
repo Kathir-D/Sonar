@@ -366,6 +366,8 @@ final class SonarPermissions: ObservableObject {
                         SonarLog.write("permissions: Spotify answered an Apple Event, so Automation is granted")
                     case .denied:
                         self.publish(.blocked, for: .automation)
+                    case .needsConsent:
+                        self.publish(.needsGrant, for: .automation)
                     case .unknown:
                         break
                     }

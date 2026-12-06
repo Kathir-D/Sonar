@@ -1804,7 +1804,13 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             },
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
-                self.queue.async { self.rebuildIfNeeded(reason: .wake, force: true) }
+                self.queue.async {
+                    // Re-armed here: the hold set at willSleep is timed on the
+                    // wall clock, which kept running through the sleep, so it
+                    // had always expired by the time the Mac woke.
+                    self.setSleepHold(true)
+                    self.rebuildIfNeeded(reason: .wake, force: true)
+                }
             },
         ]
     }
