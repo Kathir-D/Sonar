@@ -14,7 +14,7 @@ enum AutoPauseRanges {
     static let resumeDelayStep: Double = 0.1
     /// Loudness threshold as stored: linear RMS. Kept for clamping stored
     /// values; the slider itself works in decibels (see `sensitivityDB`).
-    static let sensitivity: ClosedRange<Double> = 0.001...0.3
+    static let sensitivity: ClosedRange<Double> = 0.001...0.32
     /// The slider's scale, in dBFS. Loudness is perceived logarithmically and
     /// real program audio spans 40 dB, so a linear RMS slider put its middle at
     /// -20 dBFS - louder than most dialogue - and "medium sensitivity" quietly

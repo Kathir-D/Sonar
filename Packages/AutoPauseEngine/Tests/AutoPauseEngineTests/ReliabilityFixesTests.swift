@@ -187,3 +187,31 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     #expect(spotify.playerState() == .playing)
     #expect(!adapter.isOwned)
 }
+
+// MARK: - Repeated restores coalesce (council round 1 blocker)
+
+@Test func restoresSentEveryTickDoNotSupersedeEachOtherAndStrandTheVolume() {
+    // The engine calls restore() on every quiet tick. With Spotify slow to
+    // report our pause, the first restore is still reading state when the next
+    // tick arrives. That must not count as "new sound": the fade-in has to
+    // finish and hand back the user's volume.
+    let spotify = LaggySpotify()
+    spotify.lag = 0.3
+    spotify.vol = 80
+    let adapter = SpotifyFadeAdapter(control: spotify, mode: .fadeAndPause, fadeOutDuration: 0.2, fadeInDuration: 0.4)
+    adapter.rereadDelay = 0
+    adapter.fadeStepInterval = 0.02
+    adapter.duckSync(source: "tap")
+    #expect(adapter.isOwned)
+    #expect(spotify.volume() == 0)
+
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        adapter.restore() // one per 0.1 s tick, as the engine sends them
+        Thread.sleep(forTimeInterval: 0.1)
+        if !adapter.isOwned, spotify.volume() == 80 { break }
+    }
+    #expect(!adapter.isOwned)
+    #expect(spotify.playerState() == .playing)
+    #expect(spotify.volume() == 80, "the restore was superseded by its own retries")
+}

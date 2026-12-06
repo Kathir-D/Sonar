@@ -78,12 +78,22 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// This is the pause, not the ownership: a fade owns the player for its
     /// whole length, and the state can still be stale long after that.
     private var pausedAt: Date?
-    /// How long after our own command a reported state is not yet trusted.
-    private static let stateSettleWindow: TimeInterval = 2.0
     /// True while the volume we are responsible for is being restored, so a
     /// reconcile landing mid-fade-in does not read our own `play` as the user
     /// having resumed by hand.
     private var _restoreInProgress = false
+    /// True from the moment a restore is queued until it has finished.
+    ///
+    /// The engine calls `restore()` on every quiet tick. `_restoreInProgress`
+    /// only goes up once the restore is past its state read, which can take up
+    /// to a second while Spotify catches up with our pause, so the next tick's
+    /// `restore()` used to bump the generation and supersede the restore that
+    /// was already running. A restore superseded mid-fade-in hands ownership
+    /// over to the duck that superseded it - and here there was no duck, so
+    /// Spotify was left playing at the ducked volume with nobody owning it.
+    /// Repeated restores are one action, so they coalesce on this flag; only a
+    /// duck can supersede a restore.
+    private var _restoreQueued = false
     /// The user's volume from a fade-in that a new duck cut short.
     ///
     /// A fade-in interrupted by sound coming back leaves Spotify playing at
@@ -204,9 +214,17 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     public func restore() {
         // Same reasoning in the other direction: repeated restores while one
         // is already running must not cancel each other.
-        if !restoreInProgress { nextGeneration() }
+        lock.lock()
+        let alreadyQueued = _restoreQueued || _restoreInProgress
+        _restoreQueued = true
+        if !alreadyQueued { _generation &+= 1 }
+        lock.unlock()
+        if alreadyQueued { return }
         queue.async { [weak self] in
-            autoreleasepool { self?.restoreSync() }
+            autoreleasepool {
+                self?.restoreSync()
+                self?.clearRestoreQueued()
+            }
         }
     }
 
@@ -303,6 +321,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
 
     // MARK: - Internals
 
+    private func clearRestoreQueued() {
+        lock.lock()
+        _restoreQueued = false
+        lock.unlock()
+    }
+
     private func currentGeneration() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
@@ -366,7 +390,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// How long after our own pause a "playing" read is re-checked. About three
     /// times the measured lag: long enough to ride it out under load, short
     /// enough that a real press of play is believed within a second and the
-    /// adapter's queue is never held for long.
+    /// adapter's serial queue is held for at most about a second.
     private static let settlePollLimit: TimeInterval = 1.0
 
     private func markPaused() {
@@ -461,8 +485,16 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             // Paused/stopped/unknown: user (or Spotify) owns the state.
             // Never take ownership -> later restore() can never resume.
             // A fade-in we abandoned must not leave the volume where it stopped.
-            if let carried, probe.state == .paused || probe.state == .stopped {
-                control.setVolume(carried)
+            if let carried {
+                if probe.state == .paused || probe.state == .stopped {
+                    control.setVolume(carried)
+                } else {
+                    // Unreadable right now: keep it for the next attempt rather
+                    // than lose the user's volume for good.
+                    lock.lock()
+                    _interruptedRestoreVolume = carried
+                    lock.unlock()
+                }
             }
             lock.lock()
             lastSkipProbeAt = Date()
