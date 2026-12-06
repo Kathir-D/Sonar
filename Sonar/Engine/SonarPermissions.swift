@@ -652,20 +652,16 @@ final class SonarPermissions: ObservableObject {
     }
 
     private static func requestScreenRecording() -> SonarPermissionState {
-        // Ask for the service the tap needs. TCC shows the "record your system
-        // audio" prompt only while it would still ask; after a refusal only
-        // System Settings can change it. The tap restart the caller does is
-        // the fallback trigger when the SPI is unavailable.
-        if AudioCapturePermission.requestAccess() != nil {
-            switch AudioCapturePermission.status() {
-            case .granted: return .granted
-            case .notDetermined: return .needsGrant
-            case .denied: return .blocked
-            case .unknown: break
-            }
-        }
+        // Apple documents the system-audio prompt as implicit: it appears the
+        // first time you capture a tap. The engine has to be restarting the
+        // tap for that side effect to happen, so the caller does that too.
         _ = CGRequestScreenCaptureAccess()
-        return CGPreflightScreenCaptureAccess() ? .granted : .blocked
+        switch AudioCapturePermission.status() {
+        case .granted: return .granted
+        case .notDetermined: return .needsGrant
+        case .denied: return .blocked
+        case .unknown: return CGPreflightScreenCaptureAccess() ? .granted : .blocked
+        }
     }
 
     /// Blocks on the system dialog while it is up, and does not come back until

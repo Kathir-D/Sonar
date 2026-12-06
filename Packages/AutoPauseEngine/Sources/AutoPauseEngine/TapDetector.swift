@@ -1588,6 +1588,13 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.unlock()
         guard fresh != previous else { return }
         onDiagnostic?("system audio recording permission: \(previous.rawValue) -> \(fresh.rawValue)")
+        if fresh == .denied {
+            // A visible revocation outranks audio heard earlier: from here on
+            // the tap only delivers silence.
+            lock.lock()
+            _heardRealAudio = false
+            lock.unlock()
+        }
         if fresh == .granted, previous != .unknown, running {
             rebuildIfNeeded(reason: .retry, force: true)
         }

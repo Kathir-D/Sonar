@@ -16,7 +16,10 @@ import Foundation
 ///
 /// Public API has no reader for this service (`CGPreflightScreenCaptureAccess`
 /// is the *screen* capture service and answers differently), so this calls the
-/// TCC framework's `TCCAccessPreflight` through `dlsym`. If the symbol is ever
+/// TCC framework's `TCCAccessPreflight(CFStringRef, CFDictionaryRef) -> int`
+/// through `dlsym`. Only the read is used; the request SPI takes a completion
+/// block and is not worth the ABI risk, since creating the tap raises the
+/// prompt anyway. If the symbol is ever
 /// missing the answer is `.unknown` and callers fall back to their old
 /// behaviour rather than refusing to work.
 public enum AudioCapturePermission {
@@ -30,40 +33,28 @@ public enum AudioCapturePermission {
     }
 
     private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
-    private typealias Request = @convention(c) (CFString, CFDictionary?) -> Bool
 
     private static let serviceName = "kTCCServiceAudioCapture"
 
     /// Resolved once; function pointers into a system framework are immutable.
-    private nonisolated(unsafe) static let symbols: (preflight: Preflight?, request: Request?) = {
+    private nonisolated(unsafe) static let preflight: Preflight? = {
         guard let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY)
-        else { return (nil, nil) }
-        let preflight = dlsym(handle, "TCCAccessPreflight").map { unsafeBitCast($0, to: Preflight.self) }
-        let request = dlsym(handle, "TCCAccessRequest").map { unsafeBitCast($0, to: Request.self) }
-        return (preflight, request)
+        else { return nil }
+        return dlsym(handle, "TCCAccessPreflight").map { unsafeBitCast($0, to: Preflight.self) }
     }()
 
     /// True when TCC can be asked at all on this OS.
-    public static var isAvailable: Bool { symbols.preflight != nil }
+    public static var isAvailable: Bool { preflight != nil }
 
     /// Current grant. Cheap (one XPC round trip to tccd), safe off the main
     /// thread, never prompts.
     public static func status() -> Status {
-        guard let preflight = symbols.preflight else { return .unknown }
+        guard let preflight else { return .unknown }
         switch preflight(serviceName as CFString, nil) {
         case 0: return .granted
         case 1: return .denied
         case 2: return .notDetermined
         default: return .unknown
         }
-    }
-
-    /// Ask for the grant. Shows the system prompt only when TCC still would
-    /// (never asked); blocks until it is answered, so call it off the main
-    /// thread. Returns nil when the SPI is unavailable.
-    @discardableResult
-    public static func requestAccess() -> Bool? {
-        guard let request = symbols.request else { return nil }
-        return request(serviceName as CFString, nil)
     }
 }

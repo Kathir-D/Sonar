@@ -354,7 +354,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // up a duck it was in the middle of - then re-ducked, in a loop.
         var latest = state
         while latest == .playing,
-            Date().timeIntervalSince(sentPauseAt) < Self.stateSettleWindow
+            Date().timeIntervalSince(sentPauseAt) < Self.settlePollLimit
         {
             Thread.sleep(forTimeInterval: Self.settlePollInterval)
             latest = control.playerState()
@@ -363,6 +363,11 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     }
 
     private static let settlePollInterval: TimeInterval = 0.1
+    /// How long after our own pause a "playing" read is re-checked. About three
+    /// times the measured lag: long enough to ride it out under load, short
+    /// enough that a real press of play is believed within a second and the
+    /// adapter's queue is never held for long.
+    private static let settlePollLimit: TimeInterval = 1.0
 
     private func markPaused() {
         lock.lock()
