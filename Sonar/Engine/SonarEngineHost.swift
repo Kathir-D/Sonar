@@ -99,6 +99,7 @@ final class SonarEngineHost: ObservableObject {
 
     /// Live-apply prefs. Restarts the tap only when rules changed.
     func apply(_ prefs: AutoPausePreferencesModel, forceTapRebuild: Bool = false) {
+        let wasEnabled = controller.enabled
         controller.enabled = prefs.enabled
         controller.fusion.activeDuration = prefs.activeDuration
         controller.fusion.quietDuration = prefs.quietDuration
@@ -142,7 +143,14 @@ final class SonarEngineHost: ObservableObject {
             controller.tap?.config = tapConfig
         }
 
-        if !prefs.enabled, controller.adapter.isOwned {
+        // On switch-off, always queue a restore rather than only when already
+        // ducked: a duck the last tick dispatched may not have taken ownership
+        // yet, and with no ticks left nothing else would undo its pause. The
+        // restore runs after it on the adapter's serial queue, and is a no-op
+        // when nothing was paused.
+        if wasEnabled, !prefs.enabled {
+            controller.adapter.restore()
+        } else if !prefs.enabled, controller.adapter.isOwned {
             controller.adapter.restore()
         }
         SonarStatePublisher.shared.setEnabled(
