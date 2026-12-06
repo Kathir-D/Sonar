@@ -816,11 +816,11 @@ private func fadeAdapter(
     #expect(fake.state == .playing, "a superseded duck must not pause playback")
 }
 
-@Test func aSupersededRestorePlaysButDoesNotFadeTheVolumeBack() {
-    // Restore path: `play` is issued before the generation is re-checked, so a
-    // supersede in that window must still play (the user is owed playback
-    // after a quiet streak) but must not start a stale fade-in that would
-    // fight whatever the new operation does next.
+@Test func aRestoreSupersededBeforePlayLeavesTheDuckInCharge() {
+    // Restore path: the generation is checked before `play`. A duck that
+    // supersedes the restore while it is still reading Spotify's state takes
+    // over a player that is still paused and still ours, so the restore must
+    // neither press play nor start a stale fade-in.
     let fake = FakeSpotifyControl()
     let log = AdapterEventLog()
     let adapter = fadeAdapter(fake, out: 0, back: 0.3)
@@ -832,9 +832,8 @@ private func fadeAdapter(
     fake.resetCalls()
 
     // `reread()` reads the player state right after `play`; that is where a
-    // competing operation would bump the generation. The queued duck is a
-    // guaranteed no-op because this restore bailed before releasing
-    // ownership, so nothing races with the assertions.
+    // competing operation would bump the generation. The rival duck is queued
+    // on the adapter's own queue, so it runs as soon as this restore returns.
     var superseded = false
     fake.rereadHook = { [weak adapter] in
         guard !superseded, let adapter else { return }
@@ -846,11 +845,20 @@ private func fadeAdapter(
     fake.rereadHook = nil
 
     #expect(superseded, "the hook must have run inside the restore")
-    #expect(fake.calls.contains("play"), "the resume itself must not be cancelled")
-    #expect(fake.volumesSet.isEmpty, "a superseded fade-in must not run: \(fake.volumesSet)")
-    #expect(fake.currentVolume == 0, "the volume stays where the aborted fade-in left it")
-    #expect(log.events == [.ducked(source: "poll")], "a superseded restore must not report .restored")
-    #expect(adapter.isOwned, "the early return happens before ownership is released")
+    // The hook fires on the restore's state read, before `play`. A duck that
+    // arrives then wins outright: no play, ownership kept, Spotify stays
+    // paused, and the rival duck finds it owned and does nothing.
+    #expect(!fake.calls.contains("play"), "a restore superseded before play must not press play")
+    #expect(!log.events.contains(.restored), "a superseded restore must not report .restored")
+    Thread.sleep(forTimeInterval: 0.2) // let the queued rival duck run
+    #expect(!log.events.contains(.ducked(source: "rival")), "the rival duck must find Spotify owned and do nothing")
+    #expect(adapter.isOwned)
+    #expect(fake.state == .paused)
+    #expect(fake.currentVolume == 0)
+    // The next quiet restores the user's volume as normal.
+    adapter.restoreSync()
+    #expect(fake.state == .playing)
+    #expect(fake.currentVolume == 70, "the next restore lands on the user's volume")
 }
 
 @Test func aFreshRestoreIsUnaffectedByGenerationBookkeeping() {

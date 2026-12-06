@@ -163,9 +163,22 @@ final class SonarPermissions: ObservableObject {
     func state(for permission: SonarPermission) -> SonarPermissionState {
         switch permission {
         case .screenRecording:
-            return isMeasuringLoudness ? .granted : screenRecording
+            // `isMeasuringLoudness` now means real (non-silent) audio has come
+            // through an authorised tap, which proves the grant even when TCC's
+            // per-process cached answer still says "not determined" after the
+            // user clicked Allow. Without that evidence, TCC's answer wins over
+            // "buffers are arriving": a refused grant still produces buffers.
+            if isMeasuringLoudness { return .granted }
+            return screenRecording
         case .automation:
-            return automation
+            // A command that reached Spotify outranks a probe that could not
+            // answer (or answered from a stale identity).
+            switch SpotifyAutomationEvidence.verdict {
+            case .granted where automation != .granted && automation != .targetNotRunning:
+                return .granted
+            default:
+                return automation
+            }
         }
     }
 
@@ -338,9 +351,29 @@ final class SonarPermissions: ObservableObject {
             publish(.blocked, for: .automation)
             SonarLog.write(
                 "permissions: the Automation check did not answer within "
-                    + "\(Int(InFlightTimeout.probe))s; treating it as unavailable and "
-                    + "not retrying it on the poll"
+                    + "\(Int(InFlightTimeout.probe))s; asking Spotify directly instead"
             )
+            // The check hangs on some machines even with the grant in place.
+            // A real (read-only) Apple Event answers the question for certain:
+            // it either reaches Spotify or fails with -1743.
+            requestQueue.async { [weak self] in
+                let verdict = SpotifyAutomationEvidence.probe()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch verdict {
+                    case .granted:
+                        self.publish(.granted, for: .automation)
+                        SonarLog.write("permissions: Spotify answered an Apple Event, so Automation is granted")
+                    case .denied:
+                        self.publish(.blocked, for: .automation)
+                    case .needsConsent:
+                        self.publish(.needsGrant, for: .automation)
+                    case .unknown:
+                        break
+                    }
+                    self.logChange()
+                }
+            }
         case .screenRecording:
             SonarLog.write(
                 "permissions: the screen-recording check did not answer within "
@@ -564,6 +597,16 @@ final class SonarPermissions: ObservableObject {
     private static func probeScreenRecording(
         carrying previous: SonarPermissionState
     ) -> SonarPermissionState {
+        // The service Auto-Pause actually uses is System Audio Recording
+        // (kTCCServiceAudioCapture), and TCC can answer for it directly. That
+        // answer wins: a tap without this grant delivers silent buffers, so
+        // "buffers are arriving" cannot stand in for it.
+        switch AudioCapturePermission.status() {
+        case .granted: return .granted
+        case .denied: return .blocked
+        case .notDetermined: return .needsGrant
+        case .unknown: break
+        }
         if CGPreflightScreenCaptureAccess() { return .granted }
         // A previously refused process is never re-prompted, so once we have
         // learned that the OS will not ask again, only System Settings remains.
@@ -615,7 +658,12 @@ final class SonarPermissions: ObservableObject {
         // first time you capture a tap. The engine has to be restarting the
         // tap for that side effect to happen, so the caller does that too.
         _ = CGRequestScreenCaptureAccess()
-        return CGPreflightScreenCaptureAccess() ? .granted : .blocked
+        switch AudioCapturePermission.status() {
+        case .granted: return .granted
+        case .notDetermined: return .needsGrant
+        case .denied: return .blocked
+        case .unknown: return CGPreflightScreenCaptureAccess() ? .granted : .blocked
+        }
     }
 
     /// Blocks on the system dialog while it is up, and does not come back until
