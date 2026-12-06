@@ -12,10 +12,21 @@ enum AutoPauseRanges {
     static let triggerDelayStep: Double = 0.1
     static let resumeDelay: ClosedRange<Double> = 0...10
     static let resumeDelayStep: Double = 0.1
-    /// Loudness in RMS. Smaller counts as louder, so the pane inverts this
-    /// slider rather than relabelling it.
-    static let sensitivity: ClosedRange<Double> = 0.005...0.2
-    static let sensitivityStep: Double = 0.005
+    /// Loudness threshold as stored: linear RMS. Kept for clamping stored
+    /// values; the slider itself works in decibels (see `sensitivityDB`).
+    static let sensitivity: ClosedRange<Double> = 0.001...0.3
+    /// The slider's scale, in dBFS. Loudness is perceived logarithmically and
+    /// real program audio spans 40 dB, so a linear RMS slider put its middle at
+    /// -20 dBFS - louder than most dialogue - and "medium sensitivity" quietly
+    /// ignored nearly everything a video editor plays. Middle of this range is
+    /// -35 dBFS, next to the presets.
+    static let sensitivityDB: ClosedRange<Double> = -60...(-10)
+    static let sensitivityDBStep: Double = 1
+    /// How long a gap in the other app's sound is bridged before it counts as
+    /// quiet: the pause between words, a cut, a scrub.
+    static let gapBridge: ClosedRange<Double> = 0...3
+    static let gapBridgeStep: Double = 0.05
+    static let gapBridgeDefault: Double = 0.35
 }
 
 /// Persisted Auto-Pause settings (UserDefaults, `autopause.*`).
@@ -32,6 +43,10 @@ class AutoPausePreferencesModel: ObservableObject {
         static let filterMode = "autopause.filterMode"
         static let bundleIDs = "autopause.bundleIDs"
         static let ignoreSystemSounds = "autopause.ignoreSystemSounds"
+        static let gapBridge = "autopause.gapBridge"
+        /// 2 once a threshold set on the old linear slider has been carried
+        /// over to the decibel slider.
+        static let thresholdScale = "autopause.thresholdScale"
     }
 
     /// Loudness the presets configure. `AutoPausePreset` owns the value and it
@@ -64,6 +79,10 @@ class AutoPausePreferencesModel: ObservableObject {
     /// Notification sounds, alerts and other sounds macOS itself plays never
     /// pause the music. On by default: a ding is not something to pause for.
     @Published var ignoreSystemSounds: Bool { didSet { save() } }
+    /// Seconds of silence inside another app's sound that still count as that
+    /// sound continuing. Not part of the presets: it is about the content, not
+    /// the reaction speed.
+    @Published var gapBridge: Double { didSet { save() } }
 
     private let defaults: UserDefaults
     private let permissions: SonarPermissions
@@ -93,8 +112,12 @@ class AutoPausePreferencesModel: ObservableObject {
             to: AutoPauseRanges.fade
         )
         threshold = Self.clamp(
-            defaults.object(forKey: Key.threshold) as? Double ?? Self.presetThreshold,
+            Self.migratedThreshold(defaults),
             to: AutoPauseRanges.sensitivity
+        )
+        gapBridge = Self.clamp(
+            defaults.object(forKey: Key.gapBridge) as? Double ?? AutoPauseRanges.gapBridgeDefault,
+            to: AutoPauseRanges.gapBridge
         )
         filterMode = (defaults.string(forKey: Key.filterMode)).flatMap(SourceFilterMode.init(rawValue:)) ?? .allExcept
         bundleIDs = defaults.stringArray(forKey: Key.bundleIDs) ?? []
@@ -112,6 +135,39 @@ class AutoPausePreferencesModel: ObservableObject {
         defaults.set(filterMode.rawValue, forKey: Key.filterMode)
         defaults.set(bundleIDs, forKey: Key.bundleIDs)
         defaults.set(ignoreSystemSounds, forKey: Key.ignoreSystemSounds)
+        defaults.set(gapBridge, forKey: Key.gapBridge)
+        defaults.set(2, forKey: Key.thresholdScale)
+    }
+
+    /// The stored threshold, carried over from the old linear slider once.
+    ///
+    /// What a user chose on the old slider was a *position* ("about the
+    /// middle"), not an RMS number; the number was an artefact of a linear
+    /// scale that put the middle at -20 dBFS and made the feature ignore most
+    /// dialogue and music. So a hand-set value keeps its slider position on the
+    /// new decibel scale. Preset values are real choices and are kept as they
+    /// are.
+    static func migratedThreshold(_ defaults: UserDefaults) -> Double {
+        guard let stored = defaults.object(forKey: Key.threshold) as? Double else {
+            return presetThreshold
+        }
+        if defaults.integer(forKey: Key.thresholdScale) >= 2 { return stored }
+        let isPresetValue = AutoPausePreset.allCases.contains { abs(Double($0.threshold) - stored) < 0.0001 }
+        let migrated: Double
+        if isPresetValue {
+            migrated = stored
+        } else {
+            let old: ClosedRange<Double> = 0.005...0.2
+            let position = 1 - (min(max(stored, old.lowerBound), old.upperBound) - old.lowerBound)
+                / (old.upperBound - old.lowerBound)
+            migrated = thresholdForSensitivity(position)
+            SonarLog.write(
+                "autopause: sensitivity carried over to the decibel slider: "
+                    + String(format: "%.3f -> %.4f (%.0f dBFS)", stored, migrated, decibels(migrated)))
+        }
+        defaults.set(migrated, forKey: Key.threshold)
+        defaults.set(2, forKey: Key.thresholdScale)
+        return migrated
     }
 
     // MARK: - Enabling
@@ -217,15 +273,42 @@ class AutoPausePreferencesModel: ObservableObject {
     /// dragging right has to mean "picks up more", otherwise the label lies
     /// and the bug is invisible.
     var sensitivityPosition: Double {
-        let range = AutoPauseRanges.sensitivity
-        return 1 - (threshold - range.lowerBound) / (range.upperBound - range.lowerBound)
+        let range = AutoPauseRanges.sensitivityDB
+        let db = min(max(Self.decibels(threshold), range.lowerBound), range.upperBound)
+        return (range.upperBound - db) / (range.upperBound - range.lowerBound)
     }
 
     func setSensitivityPosition(_ position: Double) {
-        let range = AutoPauseRanges.sensitivity
+        threshold = Self.thresholdForSensitivity(position)
+    }
+
+    /// The threshold in dBFS, for display and for typing a value.
+    var thresholdDB: Double {
+        get { Self.decibels(threshold) }
+        set {
+            let range = AutoPauseRanges.sensitivityDB
+            let db = (min(max(newValue, range.lowerBound), range.upperBound)
+                / AutoPauseRanges.sensitivityDBStep).rounded() * AutoPauseRanges.sensitivityDBStep
+            threshold = pow(10, db / 20)
+        }
+    }
+
+    /// 0 = only loud sound counts (-10 dBFS), 1 = a whisper counts (-60 dBFS),
+    /// snapped to whole decibels.
+    static func thresholdForSensitivity(_ position: Double) -> Double {
+        let range = AutoPauseRanges.sensitivityDB
         let clamped = min(max(position, 0), 1)
-        let raw = range.upperBound - clamped * (range.upperBound - range.lowerBound)
-        threshold = snap(raw, to: AutoPauseRanges.sensitivityStep, in: range)
+        let db = range.upperBound - clamped * (range.upperBound - range.lowerBound)
+        let snapped = (db / AutoPauseRanges.sensitivityDBStep).rounded() * AutoPauseRanges.sensitivityDBStep
+        return pow(10, snapped / 20)
+    }
+
+    static func decibels(_ rms: Double) -> Double {
+        20 * log10(max(rms, 0.000_001))
+    }
+
+    func setGapBridge(_ seconds: Double) {
+        gapBridge = snap(seconds, to: AutoPauseRanges.gapBridgeStep, in: AutoPauseRanges.gapBridge)
     }
 
     private func snap(_ value: Double, to step: Double, in range: ClosedRange<Double>) -> Double {

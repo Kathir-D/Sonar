@@ -27,6 +27,9 @@ final class SonarEngineHost: ObservableObject {
     @Published private(set) var uiState: AutoPauseUIState = .idle
     @Published private(set) var tapStatusText = "Tap idle"
     @Published private(set) var tapRMS: Float = 0
+    /// Loudest block from other apps over the last ~1.5 s, for the pane's level
+    /// readout next to the sensitivity slider.
+    @Published private(set) var otherAppsLevel: Float = 0
     @Published private(set) var lastEventText = "—"
     @Published private(set) var pollActive = false
     @Published private(set) var loudCountdown: TimeInterval?
@@ -42,6 +45,8 @@ final class SonarEngineHost: ObservableObject {
     /// is what made this feature look enabled while it did nothing.
     var tapIsOperational: Bool {
         guard let tap = controller.tap else { return false }
+        // Buffers without the System Audio Recording grant are all silence.
+        guard tap.captureIsAuthorized else { return false }
         return tap.isCapturing && {
             if case .active = tap.status { return true }
             return false
@@ -112,10 +117,13 @@ final class SonarEngineHost: ObservableObject {
         // second to react, because the tap never reported itself active in
         // time for the 0.1 s fusion streak to matter.
         tapConfig.activeDuration = 0
-        // Just enough hysteresis to ride out a dropped buffer or a momentary
-        // dip, not so much that it doubles the resume latency on top of
-        // `quietDuration`.
-        tapConfig.gapTolerance = 0.15
+        // How long a gap inside the other app's sound is bridged. 0.15 s (the
+        // old fixed value) is shorter than the pause between two words, so
+        // ordinary dialogue restarted the trigger countdown at nearly every
+        // word and never paused anything. The bridge no longer delays the
+        // resume either: fusion counts the resume delay from the last sound
+        // actually heard (`AudioSignal.lastLoudAt`).
+        tapConfig.gapTolerance = prefs.gapBridge
         if forceTapRebuild || fingerprint != lastRulesFingerprint {
             lastRulesFingerprint = fingerprint
             if controller.tap?.isRunning == true {
@@ -151,6 +159,7 @@ final class SonarEngineHost: ObservableObject {
             guard let self else { return }
             self.pollActive = poll?.isActive == true
             self.tapRMS = tap?.rms ?? self.controller.tap?.lastRMS ?? 0
+            self.otherAppsLevel = self.tapIsOperational ? (self.controller.tap?.recentLevel ?? 0) : 0
             let now = Date()
             if let start = self.controller.fusion.loudStreakStart {
                 let elapsed = now.timeIntervalSince(start)
