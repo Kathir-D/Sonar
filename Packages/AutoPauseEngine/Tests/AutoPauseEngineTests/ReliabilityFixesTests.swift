@@ -231,6 +231,8 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
 }
 
 @Test func neverAskedIsNotReportedAsRefused() {
+    SpotifyAutomationEvidence.reset()
+    defer { SpotifyAutomationEvidence.reset() }
     SpotifyAutomationEvidence.recordFailure(code: -1744)
     #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
     SpotifyAutomationEvidence.recordSuccess()
@@ -265,4 +267,33 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     let quiet = AudioSignal(isActive: false, rms: 0, at: at(0.375), lastLoudAt: at(0))
     #expect(fusion.evaluate(poll: AudioSignal(isActive: false), tap: quiet, now: at(0.375)) == .hold)
     #expect(fusion.quietStreakStart == at(0))
+}
+
+@Test func switchingAutoPauseOffWhileASupersededRestoreRunsIsNotSwallowed() {
+    // A fade-in restore is running, a duck has superseded it, and the user
+    // switches Auto-Pause off (one-shot restore, no more ticks). That restore
+    // must still be dispatched, so Spotify does not stay paused.
+    let fake = FakeSpotifyControl()
+    fake.currentVolume = 60
+    let adapter = SpotifyFadeAdapter(control: fake, mode: .fadeAndPause, fadeOutDuration: 0, fadeInDuration: 0.5)
+    adapter.rereadDelay = 0
+    adapter.fadeStepInterval = 0.05
+    adapter.duckSync(source: "tap")
+    var fired = false
+    fake.volumeSetHook = { volume in
+        guard !fired, volume > 0 else { return }
+        fired = true
+        adapter.duck(source: "tap")   // new sound mid fade-in
+        adapter.restore()             // Auto-Pause switched off
+    }
+    adapter.restore()
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline, !(fired && !adapter.isOwned && fake.state == .playing && fake.currentVolume == 60) {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    fake.volumeSetHook = nil
+    #expect(fired)
+    #expect(fake.state == .playing, "the switch-off restore was swallowed")
+    #expect(fake.currentVolume == 60)
+    #expect(!adapter.isOwned)
 }

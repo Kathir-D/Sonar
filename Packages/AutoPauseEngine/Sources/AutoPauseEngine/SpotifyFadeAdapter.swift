@@ -94,6 +94,11 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// Repeated restores are one action, so they coalesce on this flag; only a
     /// duck can supersede a restore.
     private var _restoreQueued = false
+    /// The generation of the restore that is queued or running. Coalescing
+    /// only applies while it is still current: once a duck has superseded it,
+    /// a new restore (such as the one-shot restore when Auto-Pause is switched
+    /// off) is a new action and must be dispatched.
+    private var _restoreGeneration: UInt64 = 0
     /// The user's volume from a fade-in that a new duck cut short.
     ///
     /// A fade-in interrupted by sound coming back leaves Spotify playing at
@@ -221,9 +226,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // Same reasoning in the other direction: repeated restores while one
         // is already running must not cancel each other.
         lock.lock()
-        let alreadyQueued = _restoreQueued || _restoreInProgress
+        let alreadyQueued = (_restoreQueued || _restoreInProgress) && _restoreGeneration == _generation
         _restoreQueued = true
-        if !alreadyQueued { _generation &+= 1 }
+        if !alreadyQueued {
+            _generation &+= 1
+            _restoreGeneration = _generation
+        }
         // Captured at request time, not when the block runs: a duck that lands
         // while this restore waits in the queue must read as superseding it,
         // or the restore would adopt the duck's generation as its own and

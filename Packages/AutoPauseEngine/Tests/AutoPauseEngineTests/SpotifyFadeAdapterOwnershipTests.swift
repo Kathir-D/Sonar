@@ -851,6 +851,7 @@ private func fadeAdapter(
     #expect(!fake.calls.contains("play"), "a restore superseded before play must not press play")
     #expect(!log.events.contains(.restored), "a superseded restore must not report .restored")
     Thread.sleep(forTimeInterval: 0.2) // let the queued rival duck run
+    #expect(!log.events.contains(.ducked(source: "rival")), "the rival duck must find Spotify owned and do nothing")
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
     #expect(fake.currentVolume == 0)

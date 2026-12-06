@@ -199,6 +199,15 @@ public enum SpotifyAutomationEvidence {
     nonisolated(unsafe) private static var lastDenialAt: Date?
     nonisolated(unsafe) private static var lastDenialCode = 0
 
+    /// Forget all evidence. For tests, which share this process-wide state.
+    public static func reset() {
+        lock.lock()
+        lastSuccessAt = nil
+        lastDenialAt = nil
+        lastDenialCode = 0
+        lock.unlock()
+    }
+
     public static func recordSuccess() {
         lock.lock()
         lastSuccessAt = Date()
