@@ -224,12 +224,19 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         let alreadyQueued = _restoreQueued || _restoreInProgress
         _restoreQueued = true
         if !alreadyQueued { _generation &+= 1 }
+        // Captured at request time, not when the block runs: a duck that lands
+        // while this restore waits in the queue must read as superseding it,
+        // or the restore would adopt the duck's generation as its own and
+        // press play while the other app is loud.
+        let generation = _generation
         lock.unlock()
         if alreadyQueued { return }
         queue.async { [weak self] in
             autoreleasepool {
-                self?.restoreSync()
-                self?.clearRestoreQueued()
+                guard let self else { return }
+                self.restoreImpl(generation: generation)
+                self.publishPhaseIfChanged()
+                self.clearRestoreQueued()
             }
         }
     }

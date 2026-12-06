@@ -25,9 +25,9 @@ public struct FusionState: Sendable {
 
     private var loudSince: Date?
     private var quietSince: Date?
-    /// Whether the loud streak that just ended was the tap's. Only then does
-    /// the tap's last-loud time describe this episode; after a hand-over from
-    /// poll it can be minutes old and would skip the resume delay.
+    /// Whether the tap was loud on the last loud tick. Only then is the tap's
+    /// last-loud time fresh enough to start the quiet clock from; after a
+    /// poll-only stretch it can be minutes old and would skip the resume delay.
     private var loudWasTap = false
 
     /// Start of the current loud streak, if any (diagnostics countdowns).
@@ -46,7 +46,7 @@ public struct FusionState: Sendable {
         let tapLoud = tap?.isActive == true
         if pollLoud || tapLoud {
             quietSince = nil
-            loudWasTap = tapLoud && !pollLoud
+            loudWasTap = tapLoud
             if loudSince == nil { loudSince = now }
             guard now.timeIntervalSince(loudSince!) >= activeDuration else { return .hold }
             switch (pollLoud, tapLoud) {

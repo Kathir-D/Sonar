@@ -236,3 +236,33 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     SpotifyAutomationEvidence.recordSuccess()
     #expect(SpotifyAutomationEvidence.verdict == .granted)
 }
+
+// MARK: - Council round 3
+
+@Test func aDuckQueuedBehindAWaitingRestoreSupersedesIt() {
+    // The restore waits in the queue behind a slow command; a duck lands in
+    // the meantime. The restore must see itself superseded and not press play.
+    let fake = FakeSpotifyControl()
+    let adapter = SpotifyFadeAdapter(control: fake, mode: .fadeAndPause, fadeOutDuration: 0, fadeInDuration: 0)
+    adapter.rereadDelay = 0
+    adapter.duckSync(source: "tap")
+    #expect(adapter.isOwned)
+    fake.resetCalls()
+    adapter.reconcile()          // occupies the queue first
+    adapter.restore()            // queued, generation captured now
+    adapter.duck(source: "tap")  // lands before the restore runs
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+    #expect(!fake.calls.contains("play"), "a restore superseded while queued pressed play")
+    #expect(adapter.isOwned)
+    #expect(fake.state == .paused)
+}
+
+@Test func whenPollAndTapAreBothLoudTheTapsFreshTimestampStillCounts() {
+    var fusion = FusionState(activeDuration: 0, quietDuration: 1.0)
+    let both = AudioSignal(isActive: true, rms: 0.2, at: at(0), lastLoudAt: at(0))
+    _ = fusion.evaluate(poll: AudioSignal(isActive: true), tap: both, now: at(0))
+    let quiet = AudioSignal(isActive: false, rms: 0, at: at(0.375), lastLoudAt: at(0))
+    #expect(fusion.evaluate(poll: AudioSignal(isActive: false), tap: quiet, now: at(0.375)) == .hold)
+    #expect(fusion.quietStreakStart == at(0))
+}
