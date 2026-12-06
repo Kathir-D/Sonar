@@ -52,7 +52,17 @@ public struct FusionState: Sendable {
             }
         } else {
             loudSince = nil
-            if quietSince == nil { quietSince = now }
+            if quietSince == nil {
+                // Count the quiet from the last moment sound was actually
+                // heard, when the detector knows it. The tap bridges short gaps
+                // before it reports quiet; starting the clock only then would add
+                // that bridge on top of the user's resume delay every time.
+                if let heard = tap?.lastLoudAt, heard <= now {
+                    quietSince = heard
+                } else {
+                    quietSince = now
+                }
+            }
             guard now.timeIntervalSince(quietSince!) >= quietDuration else { return .hold }
             return .quiet
         }

@@ -84,6 +84,15 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// reconcile landing mid-fade-in does not read our own `play` as the user
     /// having resumed by hand.
     private var _restoreInProgress = false
+    /// The user's volume from a fade-in that a new duck cut short.
+    ///
+    /// A fade-in interrupted by sound coming back leaves Spotify playing at
+    /// some fraction of the user's volume. The new duck then probes that
+    /// fraction as "the volume to restore", so every interrupted cycle
+    /// ratcheted the user's volume down, and an abandoned one left it there.
+    /// Carrying the real value across is what makes the next restore land on
+    /// the user's volume again.
+    private var _interruptedRestoreVolume: Int?
 
     private var restoreInProgress: Bool {
         lock.lock()
@@ -337,12 +346,23 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         lock.lock()
         let sentPauseAt = pausedAt
         lock.unlock()
-        guard let sentPauseAt,
+        guard let sentPauseAt else { return state }
+        // Poll rather than re-read once. Spotify 1.3.12 takes ~0.3 s to report
+        // a pause it has already obeyed (measured: playing, playing, playing,
+        // paused at 0.31 s), longer while another app is busy rendering, so a
+        // single re-read 0.2 s later still saw "playing" and the adapter gave
+        // up a duck it was in the middle of - then re-ducked, in a loop.
+        var latest = state
+        while latest == .playing,
             Date().timeIntervalSince(sentPauseAt) < Self.stateSettleWindow
-        else { return state }
-        Thread.sleep(forTimeInterval: 0.2)
-        return control.playerState()
+        {
+            Thread.sleep(forTimeInterval: Self.settlePollInterval)
+            latest = control.playerState()
+        }
+        return latest
     }
+
+    private static let settlePollInterval: TimeInterval = 0.1
 
     private func markPaused() {
         lock.lock()
@@ -428,9 +448,17 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // need to restore. Worth having because it halves the round trips on
         // the path the "instant" mode is named after.
         let probe = control.stateAndVolume()
+        lock.lock()
+        let carried = _interruptedRestoreVolume
+        _interruptedRestoreVolume = nil
+        lock.unlock()
         guard probe.state == .playing else {
             // Paused/stopped/unknown: user (or Spotify) owns the state.
             // Never take ownership -> later restore() can never resume.
+            // A fade-in we abandoned must not leave the volume where it stopped.
+            if let carried, probe.state == .paused || probe.state == .stopped {
+                control.setVolume(carried)
+            }
             lock.lock()
             lastSkipProbeAt = Date()
             lock.unlock()
@@ -441,7 +469,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         lastSkipProbeAt = nil
         lock.unlock()
         let probedAt = Date()
-        takeOwnership(pid: pid, volume: probe.volume)
+        takeOwnership(pid: pid, volume: carried ?? probe.volume)
         setDuckInProgress(true)
         defer { setDuckInProgress(false) }
         onEvent?(.ducked(source: source))
@@ -528,8 +556,15 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             defer { setRestoreInProgress(false) }
             control.play()
             reread()
-            guard generation == currentGeneration() else { return }
+            guard generation == currentGeneration() else {
+                handOverInterruptedRestore(volume: owned.volume)
+                return
+            }
             fade(to: owned.volume ?? 100, over: fadeInDuration, generation: generation)
+            guard generation == currentGeneration() else {
+                handOverInterruptedRestore(volume: owned.volume)
+                return
+            }
         case .muteOnly:
             // Mute-only never paused anything, so "playing" here is our own
             // state rather than the user jumping in. Restore the volume and
@@ -559,6 +594,19 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         pausedAt = nil
         lock.unlock()
         onEvent?(.restored)
+    }
+
+    /// A duck arrived while this restore was fading back in. Release ownership
+    /// (Spotify is playing again, so the next duck has to take it fresh) and
+    /// hand that duck the user's real volume.
+    private func handOverInterruptedRestore(volume: Int?) {
+        lock.lock()
+        _ownedPID = nil
+        _duckedVolume = nil
+        pausedAt = nil
+        _interruptedRestoreVolume = volume
+        lock.unlock()
+        onDiagnostic?("restore: interrupted by new sound, handing volume \(volume.map(String.init) ?? "?") to the next duck")
     }
 
     private func reconcileImpl() {

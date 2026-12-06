@@ -832,9 +832,8 @@ private func fadeAdapter(
     fake.resetCalls()
 
     // `reread()` reads the player state right after `play`; that is where a
-    // competing operation would bump the generation. The queued duck is a
-    // guaranteed no-op because this restore bailed before releasing
-    // ownership, so nothing races with the assertions.
+    // competing operation would bump the generation. The rival duck is queued
+    // on the adapter's own queue, so it runs as soon as this restore returns.
     var superseded = false
     fake.rereadHook = { [weak adapter] in
         guard !superseded, let adapter else { return }
@@ -847,10 +846,21 @@ private func fadeAdapter(
 
     #expect(superseded, "the hook must have run inside the restore")
     #expect(fake.calls.contains("play"), "the resume itself must not be cancelled")
-    #expect(fake.volumesSet.isEmpty, "a superseded fade-in must not run: \(fake.volumesSet)")
-    #expect(fake.currentVolume == 0, "the volume stays where the aborted fade-in left it")
-    #expect(log.events == [.ducked(source: "poll")], "a superseded restore must not report .restored")
-    #expect(adapter.isOwned, "the early return happens before ownership is released")
+    #expect(!log.events.contains(.restored), "a superseded restore must not report .restored")
+
+    // The superseded restore hands over to the rival duck instead of keeping
+    // a stale ownership of a player that is playing again (which used to make
+    // every later duck a no-op and strand the volume wherever it was). The
+    // rival duck therefore really ducks, and remembers the user's volume.
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline, !(adapter.isOwned && fake.state == .paused) {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(adapter.isOwned)
+    #expect(fake.state == .paused)
+    #expect(log.events.contains(.ducked(source: "rival")))
+    adapter.restoreSync()
+    #expect(fake.currentVolume == 70, "the next restore lands on the user's volume")
 }
 
 @Test func aFreshRestoreIsUnaffectedByGenerationBookkeeping() {
