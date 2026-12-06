@@ -60,8 +60,10 @@ both:
 - **Automation** for Spotify, to pause, resume and set the volume.
 
 Pick a preset: **Fade** eases the music down and back up, **Instant** cuts it out and back in
-(about 0.3 s each way). *Advanced settings* lets you tune trigger delay, resume delay, fade length
-and sensitivity, and you can limit auto-pause to specific apps.
+(about 0.3 s each way). *Advanced settings* lets you tune trigger delay, resume delay, fade length,
+**bridge short gaps** (how long a silence inside another app's sound, like the pause between words
+or a cut in a timeline, still counts as that app playing) and **loudness sensitivity** in dB, with a
+live readout of how loud other apps are right now. You can also limit auto-pause to specific apps.
 
 Sonar also writes its state to `~/Library/Application Support/Sonar/state.json`, which
 [Trak](https://github.com/Kathir-D/Trak) reads.
@@ -75,6 +77,12 @@ How it works, in depth: [docs/HOW-AUTOPAUSE-WORKS.md](docs/HOW-AUTOPAUSE-WORKS.m
 - **Auto-Pause won't switch on:** one of the two permissions is missing. If **Grant…** shows no
   prompt, enable it in System Settings, then press **Re-check**. Spotify has to be running for the
   Automation prompt to appear.
+- **Stopped working after an update:** each release is a new ad-hoc signature, so macOS forgets
+  the System Audio Recording grant and asks again. Sonar now reads that grant from macOS instead
+  of assuming it (a tap without it receives only silence), holds off until you answer, and shows
+  the row as missing if you haven't.
+- **Some sound doesn't pause the music:** compare the live readout under *Loudness sensitivity*
+  with the threshold. Dialogue usually sits around −20 to −35 dB.
 - **"Process polling only":** the audio tap isn't getting audio, so Sonar can't tell silence from
   sound. Press **Re-check**, or toggle Screen & System Audio Recording off and on.
 - **Empty menu bar:** check Spotify is playing and the Automation permission is granted.
