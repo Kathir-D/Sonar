@@ -324,3 +324,27 @@ private func supersededRestore(mode: DuckMode) -> FakeSpotifyControl {
     #expect(fake.volumesSet.allSatisfy { $0 == 0 }, "\(fake.volumesSet)")
     #expect(fake.currentVolume == 0)
 }
+
+// MARK: - Council round 4 (GPT-6 Luna)
+
+@Test func aSupersededRestoreDoesNotClearTheFlagOfTheRestoreQueuedAfterIt() {
+    // Spotify answers slowly (every state read takes 0.3 s) and the engine
+    // sends restore() every 0.1 s. A restore superseded by a duck must not
+    // clear the "queued" flag that now belongs to the next restore, or every
+    // later tick supersedes the running restore and the music never returns.
+    let fake = FakeSpotifyControl()
+    let adapter = SpotifyFadeAdapter(control: fake, mode: .instant)
+    adapter.rereadDelay = 0
+    adapter.duckSync(source: "tap")
+    fake.rereadHook = { Thread.sleep(forTimeInterval: 0.3) }
+    adapter.restore()             // A
+    adapter.duck(source: "tap")   // supersedes A
+    let deadline = Date().addingTimeInterval(6)
+    while Date() < deadline, adapter.isOwned {
+        adapter.restore()         // quiet ticks
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    fake.rereadHook = nil
+    #expect(!adapter.isOwned, "the music never came back")
+    #expect(fake.state == .playing)
+}

@@ -244,7 +244,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
                 guard let self else { return }
                 self.restoreImpl(generation: generation)
                 self.publishPhaseIfChanged()
-                self.clearRestoreQueued()
+                self.clearRestoreQueued(generation: generation)
             }
         }
     }
@@ -342,9 +342,13 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
 
     // MARK: - Internals
 
-    private func clearRestoreQueued() {
+    /// Only the restore the flag belongs to may clear it. A restore that a
+    /// duck superseded finishing late used to clear the flag of the restore
+    /// queued after it, and every later quiet tick then superseded the one
+    /// that was running - with slow Apple Events, the music never came back.
+    private func clearRestoreQueued(generation: UInt64) {
         lock.lock()
-        _restoreQueued = false
+        if _restoreGeneration == generation { _restoreQueued = false }
         lock.unlock()
     }
 
