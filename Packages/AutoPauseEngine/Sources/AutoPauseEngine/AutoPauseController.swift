@@ -323,6 +323,11 @@ public final class AutoPauseController: @unchecked Sendable {
                     candidateAnnounced = true
                     onEvent?(.candidate(source: source))
                 }
+                // Re-checked here: a tick already past the guard at the top must
+                // not duck after Auto-Pause was switched off (the switch-off's
+                // one-shot restore would then be superseded with no tick left
+                // to undo the pause).
+                guard enabled else { return }
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.duckSync(source: source)
                 case .onAdapterQueue: adapter.duck(source: source)

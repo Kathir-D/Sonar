@@ -577,6 +577,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // Give a reported state that may predate our own last command a moment
         // to catch up, so our pause is not read back as the user pressing play.
         let probe = (state: settledPlayerState(), volume: control.volume())
+        // A duck that arrived since this restore was requested wins outright,
+        // in every mode: Spotify is still paused (or muted) and still ours, so
+        // do nothing and let the duck find it owned. Acting first - pressing
+        // play, or writing the volume back - put the music back over the very
+        // app it had made way for, until the duck took it away again.
+        guard generation == currentGeneration() else { return }
         switch probe.state {
         case .playing where mode == .muteOnly:
             // We muted; Spotify was never paused, so "playing" is expected.
@@ -610,12 +616,6 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         }
         switch mode {
         case .fadeAndPause:
-            // A duck that arrived while this restore was reading state wins
-            // outright: Spotify is still paused and still ours, so do nothing
-            // and let the duck find it owned. Pressing play first and handing
-            // over made the duck's probe race Spotify's own lag and could put
-            // the full volume back for a moment while the other app was loud.
-            guard generation == currentGeneration() else { return }
             setRestoreInProgress(true)
             defer { setRestoreInProgress(false) }
             control.play()

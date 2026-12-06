@@ -297,3 +297,30 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     #expect(fake.currentVolume == 60)
     #expect(!adapter.isOwned)
 }
+
+// MARK: - Council round 3 (Big Pickle): every mode honours a superseding duck
+
+private func supersededRestore(mode: DuckMode) -> FakeSpotifyControl {
+    let fake = FakeSpotifyControl()
+    let adapter = SpotifyFadeAdapter(control: fake, mode: mode, fadeOutDuration: 0, fadeInDuration: 0)
+    adapter.rereadDelay = 0
+    adapter.duckSync(source: "tap")
+    fake.resetCalls()
+    adapter.reconcile()          // occupies the queue
+    adapter.restore()            // requested while quiet
+    adapter.duck(source: "tap")  // sound is back before it runs
+    Thread.sleep(forTimeInterval: 1.0)
+    return fake
+}
+
+@Test func aSupersededInstantRestoreDoesNotPressPlay() {
+    let fake = supersededRestore(mode: .instant)
+    #expect(!fake.calls.contains("play"), "\(fake.calls)")
+    #expect(fake.state == .paused)
+}
+
+@Test func aSupersededMuteOnlyRestoreDoesNotWriteTheVolumeBack() {
+    let fake = supersededRestore(mode: .muteOnly)
+    #expect(fake.volumesSet.allSatisfy { $0 == 0 }, "\(fake.volumesSet)")
+    #expect(fake.currentVolume == 0)
+}
