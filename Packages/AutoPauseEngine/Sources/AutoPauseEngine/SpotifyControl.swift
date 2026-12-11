@@ -229,14 +229,9 @@ public enum SpotifyAutomationEvidence {
     public static var verdict: Verdict {
         lock.lock()
         defer { lock.unlock() }
-        switch (lastSuccessAt, lastDenialAt) {
-        case (nil, nil): return .unknown
-        case (.some, nil): return .granted
-        case (nil, .some): return lastDenialCode == -1744 ? .needsConsent : .denied
-        case let (.some(ok), .some(no)):
-            if ok > no { return .granted }
-            return lastDenialCode == -1744 ? .needsConsent : .denied
-        }
+        guard let denied = lastDenialAt else { return lastSuccessAt == nil ? .unknown : .granted }
+        if let ok = lastSuccessAt, ok > denied { return .granted }
+        return lastDenialCode == -1744 ? .needsConsent : .denied
     }
 
     /// Send one harmless read to Spotify now, to gather evidence. Blocks for

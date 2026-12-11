@@ -37,14 +37,11 @@ public enum AudioCapturePermission {
     private static let serviceName = "kTCCServiceAudioCapture"
 
     /// Resolved once; function pointers into a system framework are immutable.
-    private nonisolated(unsafe) static let preflight: Preflight? = {
+    private static let preflight: Preflight? = {
         guard let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY)
         else { return nil }
         return dlsym(handle, "TCCAccessPreflight").map { unsafeBitCast($0, to: Preflight.self) }
     }()
-
-    /// True when TCC can be asked at all on this OS.
-    public static var isAvailable: Bool { preflight != nil }
 
     /// Current grant. Cheap (one XPC round trip to tccd), safe off the main
     /// thread, never prompts.

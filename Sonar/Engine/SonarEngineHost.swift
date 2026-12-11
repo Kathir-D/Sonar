@@ -148,9 +148,7 @@ final class SonarEngineHost: ObservableObject {
         // yet, and with no ticks left nothing else would undo its pause. The
         // restore runs after it on the adapter's serial queue, and is a no-op
         // when nothing was paused.
-        if wasEnabled, !prefs.enabled {
-            controller.adapter.restore()
-        } else if !prefs.enabled, controller.adapter.isOwned {
+        if !prefs.enabled, wasEnabled || controller.adapter.isOwned {
             controller.adapter.restore()
         }
         SonarStatePublisher.shared.setEnabled(

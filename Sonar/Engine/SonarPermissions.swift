@@ -163,22 +163,15 @@ final class SonarPermissions: ObservableObject {
     func state(for permission: SonarPermission) -> SonarPermissionState {
         switch permission {
         case .screenRecording:
-            // `isMeasuringLoudness` now means real (non-silent) audio has come
-            // through an authorised tap, which proves the grant even when TCC's
-            // per-process cached answer still says "not determined" after the
-            // user clicked Allow. Without that evidence, TCC's answer wins over
-            // "buffers are arriving": a refused grant still produces buffers.
-            if isMeasuringLoudness { return .granted }
-            return screenRecording
+            // Real audio through the tap proves the grant even while TCC's cached answer lags.
+            return isMeasuringLoudness ? .granted : screenRecording
         case .automation:
             // A command that reached Spotify outranks a probe that could not
             // answer (or answered from a stale identity).
-            switch SpotifyAutomationEvidence.verdict {
-            case .granted where automation != .granted && automation != .targetNotRunning:
+            if SpotifyAutomationEvidence.verdict == .granted, automation != .targetNotRunning {
                 return .granted
-            default:
-                return automation
             }
+            return automation
         }
     }
 

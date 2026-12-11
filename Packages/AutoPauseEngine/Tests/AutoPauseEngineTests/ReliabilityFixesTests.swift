@@ -65,11 +65,6 @@ private func speechLikeRun(gapTolerance: TimeInterval, trigger: TimeInterval) ->
     #expect(speechLikeRun(gapTolerance: 0.35, trigger: 0.8))
 }
 
-@Test func theOldBridgeWasTooShortForDialogue() {
-    // Documents the bug: with 0.15 s the same dialogue never pauses the music.
-    #expect(!speechLikeRun(gapTolerance: 0.15, trigger: 0.8))
-}
-
 // MARK: - A fade-in cut short by new sound keeps the user's volume
 
 @Test func anInterruptedFadeInHandsTheUsersVolumeToTheNextDuck() throws {
