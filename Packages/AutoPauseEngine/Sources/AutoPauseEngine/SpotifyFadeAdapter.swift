@@ -523,7 +523,10 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             case .muteOnly:
                 muteAndRecord(generation: generation)
             case .instant:
-                // Only reachable when the mode changed mid-duck.
+                // Only reachable when the mode changed mid-duck. Instant's
+                // restore only presses play, so give the user's volume back
+                // now rather than resume at the part-faded one.
+                if let want = snapshot().volume { control.setVolume(want) }
                 setDuckedVolume(control.volume())
                 control.pause()
                 markPaused()

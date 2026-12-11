@@ -142,31 +142,23 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
 
 // MARK: - The restore that nothing supersedes
 
-@Test func aQuietPeriodInsideTheFadeOutWithNoLaterSoundGivesTheVolumeBack() {
+@Test func aQuietPeriodInsideTheFadeOutWithNoLaterSoundFadesTheVolumeBack() {
     // The other app went quiet mid-fade and stayed quiet. The restore owns the
-    // outcome: Spotify never paused, so it gets the user's volume back.
-    let rig = cutShortRig { adapter, _ in adapter.restore() }
+    // outcome: Spotify never paused, so it fades back to the user's volume.
+    let rig = cutShortRig(fadeIn: 0.2) { adapter, _ in adapter.restore() }
     waitUntil { !rig.adapter.isOwned }
     settle(rig)
     #expect(!rig.adapter.isOwned)
     #expect(rig.fake.state == .playing)
     #expect(rig.fake.currentVolume == userVolume)
     #expect(pauses(rig.fake) == 0)
+    let lowest = rig.fake.volumesSet.firstIndex { $0 <= 48 }!
+    let back = Array(rig.fake.volumesSet[(lowest + 1)...])
+    #expect(back.count > 2, "jumped back instead of fading: \(rig.fake.volumesSet)")
+    #expect(back == back.sorted(), "\(back)")
     // A completed cycle, not a manual resume: the engine holds off the next
     // duck after a manual resume, so Spotify would play over the next sound.
     #expect(rig.log.reasons.isEmpty, "\(rig.log.reasons)")
-    #expect(rig.log.events.last == .restored)
-}
-
-@Test func theRestoreThatNothingSupersedesFadesBackInRatherThanJumping() {
-    let rig = cutShortRig(fadeIn: 0.2) { adapter, _ in adapter.restore() }
-    waitUntil { !rig.adapter.isOwned }
-    settle(rig)
-    let lowest = rig.fake.volumesSet.firstIndex { $0 <= 48 }!
-    let back = Array(rig.fake.volumesSet[(lowest + 1)...])
-    #expect(back.count > 2, "\(rig.fake.volumesSet)")
-    #expect(back == back.sorted(), "\(back)")
-    #expect(back.last == userVolume)
     #expect(rig.log.events.last == .restored)
 }
 
@@ -314,6 +306,22 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     #expect(rig.log.reasons == [.volumeChangedByUser], "\(rig.log.reasons)")
     #expect(!rig.adapter.isOwned)
     #expect(rig.fake.currentVolume == 30)
+}
+
+@Test func aSwitchToInstantMidDuckResumesAtTheUsersVolume() {
+    // Instant's restore only presses play. A cut-short fade finished as an
+    // instant pause must hand the user's volume back first.
+    let rig = cutShortRig { adapter, _ in
+        adapter.restore()
+        adapter.mode = .instant
+        adapter.duck(source: "tap")
+    }
+    settle(rig)
+    #expect(rig.adapter.isOwned)
+    #expect(rig.fake.state == .paused)
+    rig.adapter.restoreSync()
+    #expect(rig.fake.state == .playing)
+    #expect(rig.fake.currentVolume == userVolume)
 }
 
 @Test func aModeSwitchMidDuckFinishesTheDuckTheNewModesWay() {
