@@ -230,6 +230,24 @@ public final class AutoPauseController: @unchecked Sendable {
         suppressDuckUntilQuiet = false
     }
 
+    /// Hand back anything Auto-Pause paused, for a switch-off.
+    ///
+    /// Runs on the engine queue, so it waits for a tick already in flight.
+    /// That tick can have passed its `enabled` checks before the switch-off
+    /// (or, off-then-on fast, see `enabled` true again) and dispatched a duck.
+    /// Queued from the caller's thread, the restore could land before that
+    /// duck on the adapter queue; the duck then superseded it, and no tick was
+    /// left to undo the pause. Queued from here, it always comes after.
+    public func restoreAfterSwitchOff() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            switch self.adapterDispatch {
+            case .onEngineQueue: self.adapter.restoreSync()
+            case .onAdapterQueue: self.adapter.restore()
+            }
+        }
+    }
+
     /// One engine tick. Public + synchronous for tests.
     public func tick() {
         // The engine queue is a GCD worker thread, and the poll scan plus the

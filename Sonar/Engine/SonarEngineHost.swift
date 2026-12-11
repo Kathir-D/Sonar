@@ -146,10 +146,11 @@ final class SonarEngineHost: ObservableObject {
         // On switch-off, always queue a restore rather than only when already
         // ducked: a duck the last tick dispatched may not have taken ownership
         // yet, and with no ticks left nothing else would undo its pause. The
-        // restore runs after it on the adapter's serial queue, and is a no-op
-        // when nothing was paused.
+        // restore is queued behind any in-flight tick, so it runs after that
+        // tick's duck on the adapter's serial queue, and is a no-op when
+        // nothing was paused.
         if !prefs.enabled, wasEnabled || controller.adapter.isOwned {
-            controller.adapter.restore()
+            controller.restoreAfterSwitchOff()
         }
         SonarStatePublisher.shared.setEnabled(
             prefs.enabled, current: controller.adapter.phase, pid: controller.adapter.ownedPID)
