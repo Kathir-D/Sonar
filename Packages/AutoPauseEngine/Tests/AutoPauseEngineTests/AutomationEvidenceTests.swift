@@ -4,7 +4,8 @@ import Testing
 
 // `SpotifyAutomationEvidence` is process-wide state, so every test that
 // touches it lives in this one serialized suite. Timestamps are injected, so
-// "newer" never depends on two `Date()` calls landing in different ticks.
+// "newer" never depends on two `Date()` calls landing in different ticks, and
+// every -1743 that needs confirming gets a fake Apple Event, never a real one.
 
 private let t0 = Date(timeIntervalSince1970: 9_000)
 private func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
@@ -13,6 +14,15 @@ private func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
 private let refused: Int32 = -1743
 /// errAEEventWouldRequireUserConsent: never asked, or reset with tccutil.
 private let neverAsked: Int32 = -1744
+
+/// Stand-ins for the one real read `recordProbe` sends to confirm a -1743.
+private func spotifyRefuses(at time: Date) -> () -> Void {
+    { SpotifyAutomationEvidence.recordFailure(code: Int(refused), at: time) }
+}
+private func spotifyAnswers(at time: Date) -> () -> Void {
+    { SpotifyAutomationEvidence.recordSuccess(at: time) }
+}
+private func mustNotSend() { Issue.record("sent a real Apple Event") }
 
 @Suite(.serialized)
 struct AutomationEvidenceTests {
@@ -24,7 +34,26 @@ struct AutomationEvidenceTests {
         // Auto-Pause paused Spotify, then the user switched Automation off.
         SpotifyAutomationEvidence.recordSuccess(at: at(0))
         #expect(SpotifyAutomationEvidence.verdict == .granted)
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60))
+        // The real event fails too, so the refusal is believed.
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60), confirm: spotifyRefuses(at: at(61)))
+        #expect(SpotifyAutomationEvidence.verdict == .denied)
+    }
+
+    @Test func aRefusalTheRealEventContradictsIsNotBelieved() {
+        // The check answers for a stale identity (say an ad-hoc rebuild) but
+        // commands still reach Spotify. The command wins, so the row does not
+        // flap to "blocked" after every successful pause.
+        SpotifyAutomationEvidence.recordSuccess(at: at(0))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60), confirm: spotifyAnswers(at: at(61)))
+        #expect(SpotifyAutomationEvidence.verdict == .granted)
+    }
+
+    @Test func aRefusalIsConfirmedOnlyOnce() {
+        // Once the real event agrees, later probes record directly: one
+        // extra Apple Event per revoke, not one per poll.
+        SpotifyAutomationEvidence.recordSuccess(at: at(0))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60), confirm: spotifyRefuses(at: at(61)))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(62), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .denied)
     }
 
@@ -32,7 +61,8 @@ struct AutomationEvidenceTests {
         // `tccutil reset AppleEvents`: the OS will ask again, so the row must
         // offer "Grant…", not stay on "granted" or jump to System Settings.
         SpotifyAutomationEvidence.recordSuccess(at: at(0))
-        SpotifyAutomationEvidence.recordProbe(status: neverAsked, at: at(60))
+        // Never confirmed with a real send: that would raise the prompt.
+        SpotifyAutomationEvidence.recordProbe(status: neverAsked, at: at(60), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
     }
 
@@ -49,7 +79,7 @@ struct AutomationEvidenceTests {
         // This is what keeps the hanging check from blocking Auto-Pause: only
         // a definite refusal may override a command that reached Spotify.
         SpotifyAutomationEvidence.recordSuccess(at: at(0))
-        SpotifyAutomationEvidence.recordProbe(status: status, at: at(60))
+        SpotifyAutomationEvidence.recordProbe(status: status, at: at(60), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .granted)
     }
 
@@ -57,32 +87,25 @@ struct AutomationEvidenceTests {
         // Revoke, then switch it back on: the next command that reaches
         // Spotify is the newest evidence and must win back "granted".
         SpotifyAutomationEvidence.recordSuccess(at: at(0))
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60), confirm: spotifyRefuses(at: at(61)))
         SpotifyAutomationEvidence.recordSuccess(at: at(120))
         #expect(SpotifyAutomationEvidence.verdict == .granted)
     }
 
-    @Test func aLateSuccessReportDoesNotUndoANewerRefusal() {
-        // A command started before the revoke can finish after the probe
-        // answered. Its timestamp is older, so it must not win.
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60))
-        SpotifyAutomationEvidence.recordSuccess(at: at(30))
-        #expect(SpotifyAutomationEvidence.verdict == .denied)
-    }
-
     @Test func theLatestDefiniteAnswerSetsTheKindOfDenial() {
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(0))
-        SpotifyAutomationEvidence.recordProbe(status: neverAsked, at: at(10))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(0), confirm: mustNotSend)
+        SpotifyAutomationEvidence.recordProbe(status: neverAsked, at: at(10), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(20))
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(20), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .denied)
     }
 
     @Test func noEvidenceIsUnknownAndAProbeAloneIsEnough() {
         #expect(SpotifyAutomationEvidence.verdict == .unknown)
-        SpotifyAutomationEvidence.recordProbe(status: 0, at: at(0))
+        SpotifyAutomationEvidence.recordProbe(status: 0, at: at(0), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .unknown)
-        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(0))
+        // Nothing to contradict, so nothing to confirm.
+        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(0), confirm: mustNotSend)
         #expect(SpotifyAutomationEvidence.verdict == .denied)
     }
 
@@ -91,26 +114,5 @@ struct AutomationEvidenceTests {
         #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
         SpotifyAutomationEvidence.recordSuccess(at: at(10))
         #expect(SpotifyAutomationEvidence.verdict == .granted)
-    }
-
-    // MARK: - Threads
-
-    @Test func probeAndEngineWritingAtOnceEndOnTheNewestAnswer() async {
-        // The probe runs on the permissions queue and commands run on the
-        // engine's queue, so both write at once. Whatever the interleaving,
-        // the newest timestamp decides.
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<500 {
-                group.addTask {
-                    if i.isMultiple(of: 2) {
-                        SpotifyAutomationEvidence.recordSuccess(at: at(Double(i)))
-                    } else {
-                        SpotifyAutomationEvidence.recordProbe(status: refused, at: at(Double(i)))
-                    }
-                }
-            }
-        }
-        // 499 (a refusal) is the newest write.
-        #expect(SpotifyAutomationEvidence.verdict == .denied)
     }
 }

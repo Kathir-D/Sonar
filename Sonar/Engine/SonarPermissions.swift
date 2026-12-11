@@ -167,7 +167,8 @@ final class SonarPermissions: ObservableObject {
             return isMeasuringLoudness ? .granted : screenRecording
         case .automation:
             // A command that reached Spotify outranks a probe that could not
-            // answer (or answered from a stale identity).
+            // answer. A definite refusal from the probe is itself evidence
+            // (see `SpotifyAutomationEvidence.recordProbe`); the newest wins.
             if SpotifyAutomationEvidence.verdict == .granted, automation != .targetNotRunning {
                 return .granted
             }

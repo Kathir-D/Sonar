@@ -233,7 +233,22 @@ public enum SpotifyAutomationEvidence {
     /// the next real command fails. Every other answer (granted, Spotify not
     /// running, timeouts) is ignored, and a check that hangs never returns,
     /// so neither can override real success evidence.
-    public static func recordProbe(status: Int32, at now: Date = Date()) {
+    ///
+    /// A -1743 that contradicts a past success is confirmed with one real,
+    /// read-only Apple Event before it is believed, so a check that answers
+    /// for the wrong identity cannot beat commands that still reach Spotify.
+    /// A revoked grant fails that event with -1743 at once and shows no
+    /// prompt. -1744 is never confirmed this way: a real send would raise
+    /// the consent prompt.
+    public static func recordProbe(
+        status: Int32,
+        at now: Date = Date(),
+        confirm: () -> Void = { _ = AppleScriptSpotifyControl().playerState() }
+    ) {
+        if status == -1743, verdict == .granted {
+            confirm()
+            return
+        }
         recordFailure(code: Int(status), at: now)
     }
 
