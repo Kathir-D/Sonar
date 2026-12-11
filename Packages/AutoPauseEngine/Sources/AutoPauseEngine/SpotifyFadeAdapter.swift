@@ -108,6 +108,14 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// Carrying the real value across is what makes the next restore land on
     /// the user's volume again.
     private var _interruptedRestoreVolume: Int?
+    /// True when a fade-out lost its generation before it reached the pause,
+    /// so Spotify is still owned but still playing at a part-faded volume.
+    ///
+    /// A restore queued mid-fade bumps the generation and so cuts the fade
+    /// short. When a duck then supersedes that restore, the duck's own
+    /// `duckImpl` finds Spotify already owned. Without this flag it returned
+    /// at once and nobody finished the fade or pressed pause.
+    private var _fadeOutCutShort = false
 
     private var restoreInProgress: Bool {
         lock.lock()
@@ -207,11 +215,18 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // Keying on "is a duck already in flight" rather than "are we owned"
         // keeps the token doing its real job: a duck that arrives while a
         // *restore* is running is a new action and must supersede it.
-        if !duckInProgress { nextGeneration() }
+        //
+        // A restore that is queued (or running) at the current generation is
+        // also superseded, even while a duck is in flight. A quiet tick can
+        // queue a restore mid-fade-out; if the next loud tick left it current,
+        // it ran, found Spotify still playing at a part-faded volume, and gave
+        // up ownership as if the user had pressed play.
+        lock.lock()
+        let restorePending = _restoreQueued && _restoreGeneration == _generation
+        if !_duckInProgress || restorePending { _generation &+= 1 }
         // A duck ends any coalescing: the next restore() is a new action and
         // must be dispatched (the one-shot restore when Auto-Pause is switched
         // off has no next tick to retry it).
-        lock.lock()
         _restoreQueued = false
         lock.unlock()
         // autoreleasepool: the AppleEvent round trip returns autoreleased
@@ -375,6 +390,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _ownedPID = pid
         _ownedVolume = volume
         _duckedVolume = nil
+        _fadeOutCutShort = false
         lastSkipProbeAt = nil
         pausedAt = nil
         lock.unlock()
@@ -466,6 +482,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _duckedVolume = nil
         lastSkipProbeAt = nil
         pausedAt = nil
+        _fadeOutCutShort = false
         lock.unlock()
         onEvent?(.relinquished(reason))
         return reason
@@ -479,12 +496,21 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _duckedVolume = nil
         lastSkipProbeAt = nil
         pausedAt = nil
+        _fadeOutCutShort = false
         lock.unlock()
     }
 
     private func duckImpl(source: String, generation: UInt64) {
         let duckStartedAt = Date()
-        if isOwned { return } // already ducked; ticks keep calling duck()
+        if isOwned {
+            // Already ducked; ticks keep calling duck(). The exception is a
+            // fade-out that a superseded restore cut short: finish it.
+            guard takeFadeOutCutShort() else { return }
+            setDuckInProgress(true)
+            defer { setDuckInProgress(false) }
+            fadeOutAndPause(generation: generation)
+            return
+        }
         // Do not re-probe Spotify on every tick. The engine calls this at 10 Hz
         // for as long as another app is loud, and even a fast AppleEvent round
         // trip (5-30 ms measured, not the ~300 ms an `osascript` process spawn
@@ -538,14 +564,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
 
         switch mode {
         case .fadeAndPause:
-            fade(to: 0, over: fadeOutDuration, generation: generation)
-            guard generation == currentGeneration() else { return }
-            control.pause()
-            markPaused()
-            reread()
-            if generation == currentGeneration() {
-                setDuckedVolume(control.volume())
-            }
+            fadeOutAndPause(generation: generation)
         case .instant:
             // Instant mode never *writes* the volume, but it still has to
             // remember what it was. Without a recorded value the adapter cannot
@@ -565,6 +584,31 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
                 setDuckedVolume(control.volume())
             }
         }
+    }
+
+    private func fadeOutAndPause(generation: UInt64) {
+        fade(to: 0, over: fadeOutDuration, generation: generation)
+        guard generation == currentGeneration() else {
+            lock.lock()
+            _fadeOutCutShort = true
+            lock.unlock()
+            return
+        }
+        control.pause()
+        markPaused()
+        reread()
+        if generation == currentGeneration() {
+            setDuckedVolume(control.volume())
+        }
+    }
+
+    /// Reads and clears `_fadeOutCutShort`.
+    private func takeFadeOutCutShort() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = _fadeOutCutShort
+        _fadeOutCutShort = false
+        return value
     }
 
     private func restoreImpl(generation: UInt64) {
@@ -697,7 +741,12 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // its own duck, which is the loud blare the mode exists to prevent.
         let volume = control.volume()
         let state = settledPlayerState()
-        let ourOwnChange = duckInProgress || restoreInProgress
+        lock.lock()
+        let fadeOutCutShort = _fadeOutCutShort
+        lock.unlock()
+        // A cut-short fade-out is still playing because of us: the duck that
+        // superseded the restore is queued to finish it.
+        let ourOwnChange = duckInProgress || restoreInProgress || fadeOutCutShort
         if state == .playing, !ourOwnChange, mode != .muteOnly {
             restoreVolumeIfUntouched(ownedVolume: owned.volume, duckedVolume: owned.ducked)
             relinquish(reason: .manuallyResumed)

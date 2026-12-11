@@ -336,3 +336,51 @@ private func supersededRestore(mode: DuckMode) -> FakeSpotifyControl {
     #expect(!adapter.isOwned, "the music never came back")
     #expect(fake.state == .playing)
 }
+
+// MARK: - A duck that lands behind a queued restore mid-fade-out
+
+@Test func aDuckDuringAFadeOutSupersedesTheRestoreQueuedBeforeIt() {
+    // A whole quiet period fits inside one fade-out: a quiet tick queues a
+    // restore, then a loud tick calls duck() while the fade-out is still in
+    // flight. That duck must supersede the queued restore. Otherwise the
+    // restore runs as current, finds Spotify playing at a part-faded volume,
+    // and gives up ownership; the next duck then takes that lowered volume as
+    // the user's, and the music comes back too quiet.
+    let fake = FakeSpotifyControl()
+    fake.currentVolume = 80
+    let adapter = SpotifyFadeAdapter(
+        control: fake, mode: .fadeAndPause, fadeOutDuration: 0.5, fadeInDuration: 0)
+    adapter.rereadDelay = 0
+    adapter.fadeStepInterval = 0.05
+    let log = AdapterEventLog()
+    adapter.onEvent = { log.record($0) }
+    let injected = NSLock()
+    var didInject = false
+    fake.volumeSetHook = { [weak adapter] volume in
+        injected.lock()
+        defer { injected.unlock() }
+        guard !didInject, volume <= 48 else { return }
+        didInject = true
+        adapter?.restore() // quiet tick
+        adapter?.duck(source: "tap") // loud tick, fade-out still in flight
+    }
+
+    adapter.duck(source: "tap")
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline, !(adapter.isOwned && fake.state == .paused) {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    fake.volumeSetHook = nil
+    #expect(adapter.isOwned)
+    #expect(fake.state == .paused)
+    #expect(!log.reasons.contains(.manuallyResumed),
+            "the superseded restore relinquished a duck that was still fading out")
+
+    // The volume only ever went down while the other app was loud.
+    #expect(fake.volumesSet == fake.volumesSet.sorted(by: >), "\(fake.volumesSet)")
+
+    adapter.restoreSync()
+    #expect(!adapter.isOwned)
+    #expect(fake.state == .playing)
+    #expect(fake.currentVolume == 80, "the part-faded volume was kept as the user's")
+}
