@@ -49,8 +49,8 @@ struct AutomationEvidenceTests {
     }
 
     @Test func aRefusalIsConfirmedOnlyOnce() {
-        // Once the real event agrees, later probes record directly: one
-        // extra Apple Event per revoke, not one per poll.
+        // Once the real event agrees, later probes record directly: a
+        // revoke costs one extra Apple Event, not one per poll.
         SpotifyAutomationEvidence.recordSuccess(at: at(0))
         SpotifyAutomationEvidence.recordProbe(status: refused, at: at(60), confirm: spotifyRefuses(at: at(61)))
         SpotifyAutomationEvidence.recordProbe(status: refused, at: at(62), confirm: mustNotSend)

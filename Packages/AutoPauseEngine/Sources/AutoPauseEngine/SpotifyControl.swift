@@ -238,8 +238,12 @@ public enum SpotifyAutomationEvidence {
     /// read-only Apple Event before it is believed, so a check that answers
     /// for the wrong identity cannot beat commands that still reach Spotify.
     /// A revoked grant fails that event with -1743 at once and shows no
-    /// prompt. -1744 is never confirmed this way: a real send would raise
-    /// the consent prompt.
+    /// prompt, and the denial it records ends further confirmations. If the
+    /// check keeps contradicting real events, every read confirms again. A
+    /// confirmation that cannot answer (a hung Spotify can take the script's
+    /// full 4 s, past the 3 s read deadline) records nothing, so the past
+    /// success stands. -1744 is never confirmed this way: a real send would
+    /// raise the consent prompt.
     public static func recordProbe(
         status: Int32,
         at now: Date = Date(),
