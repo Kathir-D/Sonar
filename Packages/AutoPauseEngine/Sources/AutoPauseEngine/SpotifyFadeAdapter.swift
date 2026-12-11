@@ -506,6 +506,16 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             // Already ducked; ticks keep calling duck(). The exception is a
             // fade-out that a superseded restore cut short: finish it.
             guard takeFadeOutCutShort() else { return }
+            // Same pid or hands off, as everywhere else: never pause a
+            // Spotify that restarted while the fade was cut short.
+            guard let pid = liveSpotifyPID(retries: 1) else {
+                relinquish(reason: .playerGone)
+                return
+            }
+            guard pid == snapshot().pid else {
+                relinquish(reason: .pidChanged)
+                return
+            }
             setDuckInProgress(true)
             defer { setDuckInProgress(false) }
             fadeOutAndPause(generation: generation)
