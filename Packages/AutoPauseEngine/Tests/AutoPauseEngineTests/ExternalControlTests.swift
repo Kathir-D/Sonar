@@ -120,6 +120,42 @@ private func duckedController(
     #expect(fake.state == .paused)
 }
 
+/// The app runs adapter work on the adapter's own queue. One tick then queues
+/// the reconcile and, right after it, a duck. The reconcile sets the
+/// suppression flag only when it runs, so the duck already in the queue must
+/// check the flag again, or it pauses Spotify straight after the user's play.
+@Test func manualResumeWhileLoudIsNotOverriddenByAQueuedDuck() {
+    let fake = FakeSpotifyControl()
+    let log = EngineEventLog()
+    let poll = RecordingPoll()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    let controller = AutoPauseController(poll: poll, tap: nil, adapter: adapter(fake, .instant))
+    controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
+    controller.reconcileInterval = 0
+    controller.onEvent = { log.record($0) }
+
+    // Duck synchronously so the test starts from a known owned state.
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+    #expect(fake.state == .paused)
+
+    controller.adapterDispatch = .onAdapterQueue
+    fake.state = .playing  // the user presses play while the video is loud
+    fake.resetCalls()
+    controller.tick()  // queues reconcile, then duck
+
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline, !log.events.contains(.relinquished(.manuallyResumed)) {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(log.events.contains(.relinquished(.manuallyResumed)), "got \(log.events)")
+    // Let the duck that was queued behind the reconcile run.
+    Thread.sleep(forTimeInterval: 0.3)
+    #expect(!fake.calls.contains("pause"), "queued duck overrode the user's play: \(fake.calls)")
+    #expect(fake.state == .playing)
+    #expect(!controller.adapter.isOwned)
+}
+
 @Test func manualVolumeChangeWhileLoudDoesNotReDuckUntilQuiet() {
     let fake = FakeSpotifyControl()
     let log = EngineEventLog()

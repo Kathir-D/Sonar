@@ -356,7 +356,14 @@ public final class AutoPauseController: @unchecked Sendable {
                 guard enabled else { return }
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.duckSync(source: source)
-                case .onAdapterQueue: adapter.duck(source: source)
+                case .onAdapterQueue:
+                    // A reconcile queued earlier in this tick can relinquish
+                    // and set the flag after it was read above. Check it again
+                    // when the duck actually runs, so that duck does not
+                    // override the user's play or volume change.
+                    adapter.duck(source: source) { [weak self] in
+                        !(self?.suppressDuckUntilQuiet ?? true)
+                    }
                 }
             case .quiet:
                 suppressDuckUntilQuiet = false

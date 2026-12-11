@@ -191,7 +191,11 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
 
     /// Duck Spotify because `source` is producing audio. Async on the serial
     /// queue; safe to call every tick (no-ops while already owned).
-    public func duck(source: String) {
+    ///
+    /// `shouldProceed` runs on the adapter queue just before the duck. It lets
+    /// the caller cancel a duck that is already queued, for example when a
+    /// reconcile queued ahead of it finds that the user took over.
+    public func duck(source: String, shouldProceed: (@Sendable () -> Bool)? = nil) {
         // Only supersede what is already running when this is genuinely a new
         // action.
         //
@@ -217,6 +221,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // autoreleasepool: the AppleEvent round trip returns autoreleased
         // descriptors and this queue is a GCD worker thread.
         queue.async { [weak self] in
+            if let shouldProceed, !shouldProceed() { return }
             autoreleasepool { self?.duckSync(source: source) }
         }
     }
