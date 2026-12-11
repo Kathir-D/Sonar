@@ -208,21 +208,54 @@ public enum SpotifyAutomationEvidence {
         lock.unlock()
     }
 
-    public static func recordSuccess() {
+    public static func recordSuccess(at now: Date = Date()) {
         lock.lock()
-        lastSuccessAt = Date()
+        lastSuccessAt = now
         lock.unlock()
     }
 
     /// errAEEventNotPermitted (-1743, refused) or
     /// errAEEventWouldRequireUserConsent (-1744, never asked). Anything else
     /// (timeouts, Spotify not running) says nothing about the grant.
-    public static func recordFailure(code: Int) {
+    public static func recordFailure(code: Int, at now: Date = Date()) {
         guard code == -1743 || code == -1744 else { return }
         lock.lock()
-        lastDenialAt = Date()
+        lastDenialAt = now
         lastDenialCode = code
         lock.unlock()
+    }
+
+    /// Record what `AEDeterminePermissionToAutomateTarget` answered.
+    ///
+    /// A definite -1743 (refused) or -1744 (never asked) is newer than any
+    /// past success, so it must win: otherwise the pane keeps saying
+    /// "granted" after the user revokes the grant in System Settings, until
+    /// the next real command fails. Every other answer (granted, Spotify not
+    /// running, timeouts) is ignored, and a check that hangs never returns,
+    /// so neither can override real success evidence.
+    ///
+    /// A -1743 that contradicts a past success is confirmed with one real,
+    /// read-only Apple Event before it is believed, so a check that answers
+    /// for the wrong identity cannot beat commands that still reach Spotify.
+    /// A revoked grant fails that event with -1743 at once and shows no
+    /// prompt, and the denial it records ends further confirmations. If the
+    /// check keeps contradicting real events, every read confirms again. A
+    /// confirmation that cannot answer (a hung Spotify can take the script's
+    /// full 4 s, past the 3 s read deadline) records nothing, so the past
+    /// success stands; the overrun only sets off the app's usual timed-out
+    /// read handling. -1744 is never confirmed this way: a real send would
+    /// raise the consent prompt. The confirmation blocks, so call this off
+    /// the main thread.
+    public static func recordProbe(
+        status: Int32,
+        at now: Date = Date(),
+        confirm: () -> Void = { _ = AppleScriptSpotifyControl().playerState() }
+    ) {
+        if status == -1743, verdict == .granted {
+            confirm()
+            return
+        }
+        recordFailure(code: Int(status), at: now)
     }
 
     /// The most recent evidence wins.
