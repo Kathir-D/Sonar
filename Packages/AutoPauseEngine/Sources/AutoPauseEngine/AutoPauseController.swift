@@ -97,7 +97,8 @@ public final class AutoPauseController: @unchecked Sendable {
     /// slow" from the outside.
     public var onDiagnostic: (@Sendable (String) -> Void)?
 
-    private let queue = DispatchQueue(label: "sonar.autopause-engine")
+    /// Internal, not private, so tests can run a tick on it and drain it.
+    let queue = DispatchQueue(label: "sonar.autopause-engine")
     private var timer: DispatchSourceTimer?
     private var tapIsUsable = true
     private var lastReconcileAt: Date?

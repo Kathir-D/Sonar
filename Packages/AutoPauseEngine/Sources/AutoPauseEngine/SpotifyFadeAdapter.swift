@@ -58,7 +58,8 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     public var skipProbeBackoff: TimeInterval = 0.4
 
     private let control: any SpotifyControl
-    private let queue = DispatchQueue(label: "sonar.spotify-fade")
+    /// Internal, not private, so tests can drain it.
+    let queue = DispatchQueue(label: "sonar.spotify-fade")
 
     private let lock = NSLock()
     private var _ownedPID: pid_t?
