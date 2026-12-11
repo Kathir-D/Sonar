@@ -188,6 +188,9 @@ public struct TapSmoother: Sendable {
         self.config = config
     }
 
+    /// The last time a sample reached the threshold, or nil if none has.
+    public var lastLoudAt: Date? { lastLoud }
+
     /// Feed one RMS sample. Returns whether the tap signal is active.
     public mutating func sample(rms: Float, at now: Date) -> Bool {
         if rms >= config.threshold {
@@ -227,6 +230,30 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     private var _status: TapStatus = .idle
     private var _format: TapAudioFormat?
     private var _lastPeak: Float = 0
+    /// Recent loudness for the pane's level meter: the loudest block heard in
+    /// the last `levelHoldWindow`, so a meter read once a second shows the
+    /// peaks of speech rather than whichever 10 ms block happened to be last.
+    private var _levelHold: Float = 0
+    private var _levelHoldAt = Date.distantPast
+    private static let levelHoldWindow: TimeInterval = 1.5
+    /// Whether macOS lets this process record system audio, as TCC reports it.
+    /// See `AudioCapturePermission`: a tap without the grant still delivers
+    /// buffers, all of them zero, so buffers arriving proves nothing.
+    private var _captureAuthorization: AudioCapturePermission.Status = .unknown
+    /// Latched once the tap has delivered a non-silent sample. A tap without
+    /// the grant only ever delivers exact zeros, so real signal proves the grant
+    /// - and it has to be allowed to, because TCC's answer is cached for the
+    /// life of the process: after the user clicks Allow, `TCCAccessPreflight`
+    /// keeps saying "not determined" until Sonar is relaunched, while the
+    /// running tap is already carrying real audio (measured: RMS 0.26).
+    private var _heardRealAudio = false
+    private var lastAuthorizationCheck = Date.distantPast
+    private static let authorizationCheckInterval: TimeInterval = 2.0
+    /// Rate limit for the "targets unchanged" line on process-list churn. A
+    /// browser spawning and reaping helpers fires that notification several
+    /// times every ten seconds, and logging each one pushed every useful line
+    /// out of the bounded log within a couple of hours.
+    private var lastUnchangedLogAt = Date.distantPast
     private var smoother: TapSmoother
     private var timer: DispatchSourceTimer?
 
@@ -377,6 +404,12 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// on. See `teardownWatchdog`.
     private var teardownStartedAt: Date?
     private var rebuildPending = false
+    /// Whether any request folded into `rebuildPending` was forced. A forced
+    /// request (wake, retry, start) that had to wait for a teardown used to be
+    /// replayed as a plain `.afterTeardown`, which the planner answers with
+    /// "targets unchanged" - so the wake rebuild was skipped and the tap stayed
+    /// dead, with poll deciding, until some unrelated device change.
+    private var rebuildPendingForce = false
     /// True while a build is in progress, so the engine can tell "the tap is
     /// between builds and knows nothing" apart from "the tap is not available".
     /// The two look identical from outside - `isCapturing` is false either way -
@@ -549,7 +582,22 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     public var isRebuilding: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return _isRebuilding
+        if _isRebuilding { return true }
+        // Torn down for sleep and not rebuilt yet. Bounded, so a wake
+        // notification that never arrives cannot hold the engine forever.
+        if let since = _sleepHoldSince, Date().timeIntervalSince(since) < Self.sleepHoldLimit {
+            return true
+        }
+        return false
+    }
+
+    private var _sleepHoldSince: Date?
+    private static let sleepHoldLimit: TimeInterval = 20
+
+    private func setSleepHold(_ value: Bool) {
+        lock.lock()
+        _sleepHoldSince = value ? Date() : nil
+        lock.unlock()
     }
 
     private func setRebuilding(_ value: Bool) {
@@ -575,11 +623,47 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         return _lastPeak
     }
 
+    /// Loudest block (RMS, 0...1) heard from other apps in the last ~1.5 s.
+    /// For display; decisions use `latestSignal`.
+    public var recentLevel: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Date().timeIntervalSince(_levelHoldAt) <= Self.levelHoldWindow * 2 else { return 0 }
+        return _levelHold
+    }
+
+    /// The system-audio recording grant as last read from TCC.
+    public var captureAuthorization: AudioCapturePermission.Status {
+        lock.lock()
+        defer { lock.unlock() }
+        return _heardRealAudio ? .granted : _captureAuthorization
+    }
+
+    /// False only when TCC positively says this process may not record system
+    /// audio (refused, or never asked). In that state the tap runs and hands
+    /// over buffers of pure digital silence, so it must not get a vote: it
+    /// would report the room as permanently quiet and nothing would ever pause.
+    /// `.unknown` (the SPI is unavailable) is trusted, as before.
+    public var captureIsAuthorized: Bool {
+        captureAuthorization != .denied && captureAuthorization != .notDetermined
+    }
+
+    /// The grant has not been decided yet (the system prompt is up, or was
+    /// just answered and TCC's cached answer has not caught up). Distinct from
+    /// a refusal: the engine holds instead of letting process polling guess,
+    /// because polling reads an app that merely keeps its output open - a
+    /// video editor sitting idle - as loud, and would pause the music for as
+    /// long as that app is open.
+    public var captureAuthorizationPending: Bool {
+        captureAuthorization == .notDetermined
+    }
+
     public func start() {
         queue.async { [weak self] in
             guard let self else { return }
             self.running = true
             self.publishRunning()
+            self.refreshCaptureAuthorization(force: true)
             self.setStatus(.starting)
             self.rebuildIfNeeded(reason: .start, force: true)
         }
@@ -704,6 +788,8 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
                 teardownStartedAt = nil
             } else {
                 rebuildPending = true
+                // A device change always rebuilds too, so carry that as force.
+                if force || reason == .deviceChange || reason == .wake { rebuildPendingForce = true }
                 onDiagnostic?("rebuild deferred (\(reason.rawValue)): teardown in flight")
                 return
             }
@@ -719,7 +805,13 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         )
         switch plan {
         case .skip(let why):
-            onDiagnostic?("rebuild skipped (\(reason.rawValue)): \(why)")
+            // Process-list churn is constant (browsers spawn and reap helpers
+            // all the time), so its "nothing to do" answer is logged at most
+            // once a minute. Every other reason is rare enough to log in full.
+            if reason != .processChange || Date().timeIntervalSince(lastUnchangedLogAt) > 60 {
+                lastUnchangedLogAt = Date()
+                onDiagnostic?("rebuild skipped (\(reason.rawValue)): \(why)")
+            }
             return
         case .debounce:
             guard !rebuildScheduled else { return }
@@ -750,7 +842,10 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         setStatus(.starting)
         tearDownTap()
         setRebuilding(true)
-        defer { setRebuilding(false) }
+        defer {
+            setRebuilding(false)
+            setSleepHold(false)
+        }
         do {
             try buildTap(targets: wanted)
             retryDelay = 5
@@ -761,7 +856,10 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             // A failed build has usually already started an async teardown, so
             // ask for the rebuild to be re-run once that teardown lands instead
             // of building on top of a device the HAL is still destroying.
-            if tearingDown { rebuildPending = true }
+            if tearingDown {
+                rebuildPending = true
+                rebuildPendingForce = true
+            }
             scheduleRetry()
         }
     }
@@ -1346,8 +1444,10 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
                 self.tearingDown = false
                 self.teardownStartedAt = nil
                 if self.rebuildPending {
+                    let forced = self.rebuildPendingForce
                     self.rebuildPending = false
-                    self.rebuildIfNeeded(reason: .afterTeardown)
+                    self.rebuildPendingForce = false
+                    self.rebuildIfNeeded(reason: .afterTeardown, force: forced)
                 }
             }
         }
@@ -1406,14 +1506,29 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     }
 
     private func ingest(rms: Float) {
+        if rms > 0 {
+            lock.lock()
+            let first = !_heardRealAudio
+            let wasAuthorized = _captureAuthorization == .granted
+            _heardRealAudio = true
+            lock.unlock()
+            if first, !wasAuthorized {
+                onDiagnostic?("system audio recording permission: real audio is arriving, so it is granted")
+            }
+        }
         let active = smoother.sample(rms: rms, at: Date())
         publish(active: active, rms: rms)
     }
 
     private func publish(active: Bool, rms: Float) {
+        let now = Date()
         lock.lock()
-        _latest = AudioSignal(isActive: active, rms: rms)
+        _latest = AudioSignal(isActive: active, rms: rms, at: now, lastLoudAt: smoother.lastLoudAt)
         _lastPeak = max(_lastPeak, rms)
+        if rms >= _levelHold || now.timeIntervalSince(_levelHoldAt) > Self.levelHoldWindow {
+            _levelHold = rms
+            _levelHoldAt = now
+        }
         // Keep the RMS in the status for diagnostics, but do NOT notify on it.
         // This runs on every audio block (~90/s); notifying here used to
         // re-announce "tap ready" through the engine on every single buffer,
@@ -1442,10 +1557,40 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             if active != last.isActive {
                 self.publish(active: active, rms: last.rms ?? 0)
             }
+            self.refreshCaptureAuthorization()
             self.reportCaptureHealth()
         }
         t.resume()
         timer = t
+    }
+
+    /// Re-read the TCC grant every couple of seconds. The grant changes while
+    /// Sonar runs (the user answers the prompt, flips the switch in System
+    /// Settings, or an update re-signs the app and the old grant stops
+    /// applying), and a tap built without it keeps delivering silence even
+    /// after the grant arrives, so a change to "granted" forces a rebuild.
+    private func refreshCaptureAuthorization(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastAuthorizationCheck) >= Self.authorizationCheckInterval
+        else { return }
+        lastAuthorizationCheck = now
+        let fresh = AudioCapturePermission.status()
+        lock.lock()
+        let previous = _captureAuthorization
+        _captureAuthorization = fresh
+        lock.unlock()
+        guard fresh != previous else { return }
+        onDiagnostic?("system audio recording permission: \(previous.rawValue) -> \(fresh.rawValue)")
+        if fresh == .denied {
+            // A visible revocation outranks audio heard earlier: from here on
+            // the tap only delivers silence.
+            lock.lock()
+            _heardRealAudio = false
+            lock.unlock()
+        }
+        if fresh == .granted, previous != .unknown, running {
+            rebuildIfNeeded(reason: .retry, force: true)
+        }
     }
 
     /// Report the transition into and out of "receiving buffers", plus a slow
@@ -1572,6 +1717,14 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         rebuildIfNeeded(reason: .deviceChange)
     }
 
+    private func defaultOutputChanged() {
+        guard running else { return }
+        let uid = defaultOutputDeviceUID()
+        guard uid != lastTargets?.outputDeviceUID else { return }
+        onDiagnostic?("default output changed to \(uid ?? "none"), rebuilding")
+        rebuildIfNeeded(reason: .deviceChange)
+    }
+
     /// Every device the HAL currently knows about.
     private static func deviceIDs() -> Set<AudioObjectID> {
         var addr = AudioObjectPropertyAddress(
@@ -1608,6 +1761,18 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
                 guard let self else { return }
                 self.queue.async { self.deviceListChanged() }
             }
+            // Switching the output (Control Center, or an app picking its own)
+            // does not always add or remove a device, so the device list alone
+            // misses it, and the tap would stay bound to the old output.
+            var defaultOut = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectAddPropertyListenerBlock(sys, &defaultOut, self.queue) { [weak self] _, _ in
+                guard let self else { return }
+                self.queue.async { self.defaultOutputChanged() }
+            }
             var procs = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -1622,11 +1787,30 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         sleepObservers = [
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
-                self.queue.async { self.tearDownTap() }
+                self.queue.async {
+                    // Hold decisions until the wake rebuild: with the tap gone,
+                    // poll would decide, and poll reads an app that merely holds
+                    // the output open (a video editor, a paused tab) as loud.
+                    self.setSleepHold(true)
+                    // The tap is about to stop existing; "active" would be a
+                    // lie for as long as the machine sleeps (it was, in the log
+                    // that started this: status=active with no aggregate).
+                    self.setStatus(.starting)
+                    self.tearDownTap()
+                    // Nothing is built any more, so there is nothing for a
+                    // later request to find "unchanged".
+                    self.lastTargets = nil
+                }
             },
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
-                self.queue.async { self.rebuildIfNeeded(reason: .wake, force: true) }
+                self.queue.async {
+                    // Re-armed here: the hold set at willSleep is timed on the
+                    // wall clock, which kept running through the sleep, so it
+                    // had always expired by the time the Mac woke.
+                    self.setSleepHold(true)
+                    self.rebuildIfNeeded(reason: .wake, force: true)
+                }
             },
         ]
     }

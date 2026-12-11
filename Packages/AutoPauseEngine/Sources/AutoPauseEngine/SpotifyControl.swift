@@ -168,7 +168,77 @@ public final class AppleScriptSpotifyControl: SpotifyControl, @unchecked Sendabl
         var error: NSDictionary?
         guard let script = NSAppleScript(source: source) else { return nil }
         let result = script.executeAndReturnError(&error)
-        guard error == nil else { return nil }
+        guard error == nil else {
+            SpotifyAutomationEvidence.recordFailure(code: (error?[NSAppleScript.errorNumber] as? Int) ?? 0)
+            return nil
+        }
+        SpotifyAutomationEvidence.recordSuccess()
         return result.stringValue
+    }
+}
+
+/// What actually happened the last time Sonar sent Spotify an Apple Event.
+///
+/// The Automation grant cannot always be *read*: on some machines
+/// `AEDeterminePermissionToAutomateTarget` for Spotify never returns (see
+/// `SonarPermissions.probeAutomation`), and the pane then had to guess
+/// "blocked" - which also made the Auto-Pause switch refuse to turn on, while
+/// the engine was pausing and resuming Spotify perfectly well. A command that
+/// went through is proof of the grant; error -1743 is proof of its absence.
+public enum SpotifyAutomationEvidence {
+    public enum Verdict: Sendable, Equatable {
+        case granted
+        case denied
+        /// -1744: never asked; the system can still show its prompt.
+        case needsConsent
+        case unknown
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var lastSuccessAt: Date?
+    nonisolated(unsafe) private static var lastDenialAt: Date?
+    nonisolated(unsafe) private static var lastDenialCode = 0
+
+    /// Forget all evidence. For tests, which share this process-wide state.
+    public static func reset() {
+        lock.lock()
+        lastSuccessAt = nil
+        lastDenialAt = nil
+        lastDenialCode = 0
+        lock.unlock()
+    }
+
+    public static func recordSuccess() {
+        lock.lock()
+        lastSuccessAt = Date()
+        lock.unlock()
+    }
+
+    /// errAEEventNotPermitted (-1743, refused) or
+    /// errAEEventWouldRequireUserConsent (-1744, never asked). Anything else
+    /// (timeouts, Spotify not running) says nothing about the grant.
+    public static func recordFailure(code: Int) {
+        guard code == -1743 || code == -1744 else { return }
+        lock.lock()
+        lastDenialAt = Date()
+        lastDenialCode = code
+        lock.unlock()
+    }
+
+    /// The most recent evidence wins.
+    public static var verdict: Verdict {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let denied = lastDenialAt else { return lastSuccessAt == nil ? .unknown : .granted }
+        if let ok = lastSuccessAt, ok > denied { return .granted }
+        return lastDenialCode == -1744 ? .needsConsent : .denied
+    }
+
+    /// Send one harmless read to Spotify now, to gather evidence. Blocks for
+    /// at most the script's own 4 s timeout; call off the main thread.
+    @discardableResult
+    public static func probe() -> Verdict {
+        _ = AppleScriptSpotifyControl().playerState()
+        return verdict
     }
 }

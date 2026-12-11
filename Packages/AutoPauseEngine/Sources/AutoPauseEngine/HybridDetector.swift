@@ -8,11 +8,20 @@ public struct AudioSignal: Sendable, Equatable {
     public var rms: Float?
     /// When the observation was made.
     public var at: Date
+    /// When the detector last actually heard sound, if it knows.
+    ///
+    /// The tap holds `isActive` through short gaps (a breath between words, a
+    /// cut in a timeline) so one pause in a sentence does not reset the loud
+    /// streak. That hold must not also delay the resume: the quiet countdown is
+    /// measured from this moment, not from when the hold ran out, so the
+    /// configured resume delay is the delay the user actually gets.
+    public var lastLoudAt: Date?
 
-    public init(isActive: Bool, rms: Float? = nil, at: Date = Date()) {
+    public init(isActive: Bool, rms: Float? = nil, at: Date = Date(), lastLoudAt: Date? = nil) {
         self.isActive = isActive
         self.rms = rms
         self.at = at
+        self.lastLoudAt = lastLoudAt
     }
 }
 

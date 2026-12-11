@@ -741,6 +741,15 @@ struct AutoPausePreferencesView: View {
                 range: AutoPauseRanges.resumeDelay,
                 unit: "sec"
             )
+            sliderRow(
+                title: "Bridge short gaps",
+                subtitle: "Silences shorter than this inside another app's sound, like the pause "
+                    + "between words or a cut in a timeline, still count as that app playing.",
+                value: gapBridge,
+                range: AutoPauseRanges.gapBridge,
+                unit: "sec",
+                decimals: 2
+            )
             sensitivityRow
             VStack(alignment: .leading, spacing: 2) {
                 Text("Which apps count")
@@ -769,10 +778,22 @@ struct AutoPausePreferencesView: View {
     /// quietly make Sonar deaf.
     private var sensitivityRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text("Loudness sensitivity")
                 Spacer()
+                SliderNumberField(
+                    value: thresholdDB,
+                    range: AutoPauseRanges.sensitivityDB,
+                    decimals: 0,
+                    label: "Loudness threshold"
+                )
+                Text("dB")
+                    .foregroundStyle(.secondary)
             }
+            Text(levelReadout)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Slider(value: sensitivityPosition, in: 0...1)
             HStack {
                 Text("Only loud sound")
@@ -783,6 +804,21 @@ struct AutoPausePreferencesView: View {
             .foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
+    }
+
+    /// What other apps are playing right now against the threshold, so the
+    /// slider can be set by ear instead of by guessing what a number means.
+    private var levelReadout: String {
+        guard host.tapIsOperational else {
+            return "Sound from other apps counts when it is louder than this."
+        }
+        let level = host.otherAppsLevel
+        guard level > 0.000_01 else {
+            return "Other apps right now: silent. Sound louder than \(Int(model.thresholdDB.rounded())) dB pauses the music."
+        }
+        let db = AutoPausePreferencesModel.decibels(Double(level))
+        let verdict = Double(level) >= model.threshold ? "loud enough to pause" : "too quiet to pause"
+        return "Other apps right now: \(Int(db.rounded())) dB, \(verdict)."
     }
 
     // MARK: - Sliders
@@ -870,6 +906,22 @@ struct AutoPausePreferencesView: View {
             name: "Resume Delay",
             read: { model.quietDuration },
             write: { model.setResumeDelay($0) }
+        )
+    }
+
+    private var gapBridge: Binding<Double> {
+        undoableSlider(
+            name: "Bridge Short Gaps",
+            read: { model.gapBridge },
+            write: { model.setGapBridge($0) }
+        )
+    }
+
+    private var thresholdDB: Binding<Double> {
+        undoableSlider(
+            name: "Loudness Sensitivity",
+            read: { model.thresholdDB },
+            write: { model.thresholdDB = $0 }
         )
     }
 

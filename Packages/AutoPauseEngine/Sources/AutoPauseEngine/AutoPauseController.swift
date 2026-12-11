@@ -58,7 +58,23 @@ public final class AutoPauseController: @unchecked Sendable {
     public var tap: TapDetector?
     public var fusion = FusionState()
     public var adapter: SpotifyFadeAdapter
-    public var enabled = true
+    public var enabled = true {
+        didSet {
+            // Streaks measured before Auto-Pause was switched off describe a
+            // room nobody was listening to. Without this, a loud streak that
+            // began before the switch-off was still "running" when it came
+            // back on, and the first tick paused at once.
+            guard enabled != oldValue else { return }
+            queue.async { [weak self] in
+                self?.fusion.reset()
+                self?.candidateAnnounced = false
+                // A takeover belongs to the episode it happened in. Switched
+                // off, no tick reaches `.quiet` to clear it, so it would
+                // otherwise outlive the switch-off.
+                self?.suppressDuckUntilQuiet = false
+            }
+        }
+    }
     public var tickInterval: TimeInterval = 0.1
     /// Where adapter work runs. Tests use `.onEngineQueue`; the app sets
     /// `.onAdapterQueue` so a fade cannot stall detection.
@@ -110,6 +126,9 @@ public final class AutoPauseController: @unchecked Sendable {
     /// only a removal handle.
     private var terminateObserver: NSObjectProtocol?
     private var _drivingDetector: DetectorKind = .poll
+    /// Whether the last tick found the tap refused by TCC, so the change is
+    /// announced once rather than on every tick.
+    private var announcedCaptureRefused = false
     /// Fusion reports `.candidate` on every tick once the streak is long
     /// enough. Emit the event only on the transition into that state so the
     /// diagnostics log shows one line per episode, not one per tick.
@@ -232,7 +251,24 @@ public final class AutoPauseController: @unchecked Sendable {
             // `isCapturing`, not "the tap exists": a tap that never delivers
             // buffers measures nothing, and trusting it would mean never
             // pausing at all.
-            let tapIsLive = tapIsUsable && (tap?.isCapturing ?? false)
+            //
+            // And not without the System Audio Recording grant either: a tap
+            // without it delivers buffers on time, every one of them silent,
+            // so it passes every liveness check and then reports the room as
+            // permanently quiet. That is the state every ad-hoc-signed update
+            // leaves Sonar in until the grant is given again, and it looked
+            // exactly like "Auto-Pause stopped working".
+            let capturePending = tap?.captureAuthorizationPending ?? false
+            let captureRefused = !(tap?.captureIsAuthorized ?? true) && !capturePending
+            if captureRefused != announcedCaptureRefused {
+                announcedCaptureRefused = captureRefused
+                if captureRefused {
+                    onEvent?(.tapUnavailable(
+                        reason: "System Audio Recording is not allowed for Sonar "
+                            + "(\(tap?.captureAuthorization.rawValue ?? "unknown"))"))
+                }
+            }
+            let tapIsLive = tapIsUsable && (tap?.captureIsAuthorized ?? true) && (tap?.isCapturing ?? false)
             // A tap that is mid-rebuild is not the same as a tap that is
             // unavailable, and `isCapturing` cannot tell them apart: it is false
             // for the whole second or two a build takes. Letting poll decide
@@ -245,7 +281,11 @@ public final class AutoPauseController: @unchecked Sendable {
             // build lands, the tap either captures (and takes the vote back) or
             // reports `.unavailable` (and `tapIsUsable` hands it to poll for
             // good).
-            let tapIsRebuilding = !tapIsLive && (tap?.isRebuilding ?? false)
+            //
+            // Same for a grant that is still being decided: the answer is
+            // seconds away, and the alternative is poll pausing the music for
+            // every app that holds its output open.
+            let tapIsRebuilding = !tapIsLive && ((tap?.isRebuilding ?? false) || capturePending)
             if tapIsLive, !tapHasAudibleSignal {
                 tapHasAudibleSignal = true
                 onEvent?(.tapVerified)
@@ -309,6 +349,11 @@ public final class AutoPauseController: @unchecked Sendable {
                     candidateAnnounced = true
                     onEvent?(.candidate(source: source))
                 }
+                // Re-checked here: a tick already past the guard at the top must
+                // not duck after Auto-Pause was switched off (the switch-off's
+                // one-shot restore would then be superseded with no tick left
+                // to undo the pause).
+                guard enabled else { return }
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.duckSync(source: source)
                 case .onAdapterQueue: adapter.duck(source: source)

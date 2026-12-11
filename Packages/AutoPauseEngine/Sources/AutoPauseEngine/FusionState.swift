@@ -25,6 +25,10 @@ public struct FusionState: Sendable {
 
     private var loudSince: Date?
     private var quietSince: Date?
+    /// Whether the tap was loud on the last loud tick. Only then is the tap's
+    /// last-loud time fresh enough to start the quiet clock from; after a
+    /// poll-only stretch it can be minutes old and would skip the resume delay.
+    private var loudWasTap = false
 
     /// Start of the current loud streak, if any (diagnostics countdowns).
     public var loudStreakStart: Date? { loudSince }
@@ -42,6 +46,7 @@ public struct FusionState: Sendable {
         let tapLoud = tap?.isActive == true
         if pollLoud || tapLoud {
             quietSince = nil
+            loudWasTap = tapLoud
             if loudSince == nil { loudSince = now }
             guard now.timeIntervalSince(loudSince!) >= activeDuration else { return .hold }
             switch (pollLoud, tapLoud) {
@@ -52,7 +57,17 @@ public struct FusionState: Sendable {
             }
         } else {
             loudSince = nil
-            if quietSince == nil { quietSince = now }
+            if quietSince == nil {
+                // Count the quiet from the last moment sound was actually
+                // heard, when the detector knows it. The tap bridges short gaps
+                // before it reports quiet; starting the clock only then would add
+                // that bridge on top of the user's resume delay every time.
+                if loudWasTap, let heard = tap?.lastLoudAt, heard <= now {
+                    quietSince = heard
+                } else {
+                    quietSince = now
+                }
+            }
             guard now.timeIntervalSince(quietSince!) >= quietDuration else { return .hold }
             return .quiet
         }
@@ -62,5 +77,6 @@ public struct FusionState: Sendable {
     public mutating func reset() {
         loudSince = nil
         quietSince = nil
+        loudWasTap = false
     }
 }
