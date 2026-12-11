@@ -45,7 +45,7 @@ private func settle(_ controller: AutoPauseController) {
     controller.adapter.queue.sync {}
 }
 
-/// What `SonarEngineHost.apply` does on a switch-off.
+/// What `SonarEngineHost.apply` does on a switch-off. Keep in sync with it.
 private func switchOff(_ controller: AutoPauseController) {
     let wasEnabled = controller.enabled
     controller.enabled = false
@@ -158,8 +158,9 @@ private func spin(_ microseconds: Int) {
 
 @Test func aSwitchOffAtAnyMomentOfATickEndsWithTheMusicPlaying() {
     // Each round runs one tick that takes a while (a slow detector scan) and
-    // flips the switch from this thread at a random moment: before, during or
-    // after that tick. Half the rounds switch straight back on. Whatever the
+    // flips the switch from this thread at a different moment: before, during
+    // or after that tick. Every other round switches straight back on. The
+    // schedule is fixed, so a failing round names the delay to reproduce. Whatever the
     // timing, once the queues settle with no tick left to run, Spotify must be
     // playing and owned by nobody: nothing remains that could undo a pause.
     var pausedRounds = 0
@@ -168,16 +169,18 @@ private func spin(_ microseconds: Int) {
         let poll = HookPoll()
         let controller = makeController(fake, dispatch: .onAdapterQueue, poll: poll)
         poll.onRefresh = { spin(200) }
-        let backOn = Bool.random()
+        let backOn = round % 2 == 1
+        // 0...299 µs, each delay once, spread over the rounds.
+        let delay = (round * 7) % 300
 
         controller.queue.async { controller.tick() }
-        spin(Int.random(in: 0..<300))
+        spin(delay)
         switchOff(controller)
         if backOn { controller.enabled = true }
         settle(controller)
 
         if fake.calls.contains("pause") { pausedRounds += 1 }
-        #expect(fake.state == .playing, "round \(round) (back on: \(backOn)): left paused: \(fake.calls)")
+        #expect(fake.state == .playing, "round \(round) (delay \(delay) µs, back on: \(backOn)): left paused: \(fake.calls)")
         #expect(!controller.adapter.isOwned, "round \(round): still owned after the switch-off")
     }
     // Only rounds where the tick paused can fail. If none did, this test
