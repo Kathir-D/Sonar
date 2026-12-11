@@ -249,6 +249,14 @@ public final class AutoPauseController: @unchecked Sendable {
         }
     }
 
+    /// Test hook: the takeover suppression flag.
+    var isSuppressingDuckForTesting: Bool { suppressDuckUntilQuiet }
+
+    /// Test hook: returns after all work queued on the engine queue has run.
+    func drainEngineQueueForTesting() {
+        queue.sync {}
+    }
+
     /// One engine tick. Public + synchronous for tests.
     public func tick() {
         // The engine queue is a GCD worker thread, and the poll scan plus the
@@ -376,7 +384,14 @@ public final class AutoPauseController: @unchecked Sendable {
                 guard enabled else { return }
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.duckSync(source: source)
-                case .onAdapterQueue: adapter.duck(source: source)
+                case .onAdapterQueue:
+                    // A reconcile queued earlier in this tick can relinquish
+                    // and set the flag after it was read above. Check it again
+                    // when the duck actually runs, so that duck does not
+                    // override the user's play or volume change.
+                    adapter.duck(source: source) { [weak self] in
+                        !(self?.suppressDuckUntilQuiet ?? true)
+                    }
                 }
             case .quiet:
                 suppressDuckUntilQuiet = false
