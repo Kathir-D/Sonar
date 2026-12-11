@@ -129,6 +129,24 @@ public final class AutoPauseController: @unchecked Sendable {
     /// enough. Emit the event only on the transition into that state so the
     /// diagnostics log shows one line per episode, not one per tick.
     private var candidateAnnounced = false
+    /// Set when ownership is relinquished because the user manually resumed or
+    /// changed volume while another app was loud. Suppresses re-ducking for the
+    /// remainder of the current loud episode so Sonar does not fight the user;
+    /// cleared once the room goes `.quiet` (or the engine stops).
+    private let suppressionLock = NSLock()
+    private var _suppressDuckUntilQuiet = false
+    private var suppressDuckUntilQuiet: Bool {
+        get {
+            suppressionLock.lock()
+            defer { suppressionLock.unlock() }
+            return _suppressDuckUntilQuiet
+        }
+        set {
+            suppressionLock.lock()
+            _suppressDuckUntilQuiet = newValue
+            suppressionLock.unlock()
+        }
+    }
     /// Tick-rate telemetry state (engine-queue confined).
     private var tickCounter = 0
     private var lastTickReport = Date()
@@ -205,6 +223,7 @@ public final class AutoPauseController: @unchecked Sendable {
         lastReconcileAt = nil
         candidateAnnounced = false
         tapHasAudibleSignal = false
+        suppressDuckUntilQuiet = false
     }
 
     /// One engine tick. Public + synchronous for tests.
@@ -319,6 +338,9 @@ public final class AutoPauseController: @unchecked Sendable {
             }
             switch decision {
             case .candidate(let source):
+                if suppressDuckUntilQuiet {
+                    break
+                }
                 if !candidateAnnounced {
                     candidateAnnounced = true
                     onEvent?(.candidate(source: source))
@@ -333,6 +355,7 @@ public final class AutoPauseController: @unchecked Sendable {
                 case .onAdapterQueue: adapter.duck(source: source)
                 }
             case .quiet:
+                suppressDuckUntilQuiet = false
                 candidateAnnounced = false
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.restoreSync()
@@ -382,7 +405,11 @@ public final class AutoPauseController: @unchecked Sendable {
         switch event {
         case .ducked(let source): onEvent?(.ducked(source: source))
         case .restored: onEvent?(.restored)
-        case .relinquished(let reason): onEvent?(.relinquished(reason))
+        case .relinquished(let reason):
+            if reason == .manuallyResumed || reason == .volumeChangedByUser {
+                suppressDuckUntilQuiet = true
+            }
+            onEvent?(.relinquished(reason))
         case .skippedNotPlaying: onEvent?(.skippedNotPlaying)
         }
     }
