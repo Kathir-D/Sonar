@@ -208,21 +208,33 @@ public enum SpotifyAutomationEvidence {
         lock.unlock()
     }
 
-    public static func recordSuccess() {
+    public static func recordSuccess(at now: Date = Date()) {
         lock.lock()
-        lastSuccessAt = Date()
+        lastSuccessAt = now
         lock.unlock()
     }
 
     /// errAEEventNotPermitted (-1743, refused) or
     /// errAEEventWouldRequireUserConsent (-1744, never asked). Anything else
     /// (timeouts, Spotify not running) says nothing about the grant.
-    public static func recordFailure(code: Int) {
+    public static func recordFailure(code: Int, at now: Date = Date()) {
         guard code == -1743 || code == -1744 else { return }
         lock.lock()
-        lastDenialAt = Date()
+        lastDenialAt = now
         lastDenialCode = code
         lock.unlock()
+    }
+
+    /// Record what `AEDeterminePermissionToAutomateTarget` answered.
+    ///
+    /// A definite -1743 (refused) or -1744 (never asked) is newer than any
+    /// past success, so it must win: otherwise the pane keeps saying
+    /// "granted" after the user revokes the grant in System Settings, until
+    /// the next real command fails. Every other answer (granted, Spotify not
+    /// running, timeouts) is ignored, and a check that hangs never returns,
+    /// so neither can override real success evidence.
+    public static func recordProbe(status: Int32, at now: Date = Date()) {
+        recordFailure(code: Int(status), at: now)
     }
 
     /// The most recent evidence wins.

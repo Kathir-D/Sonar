@@ -635,11 +635,8 @@ final class SonarPermissions: ObservableObject {
     private static func probeAutomation() -> SonarPermissionState {
         let status = automationStatus(askUserIfNeeded: false)
         if status == noErr { return .granted }
-        // A definite refusal (-1743) or "never asked" (-1744) is newer than any
-        // past success, so record it: otherwise `state(for:)` keeps showing
-        // "granted" after the user revokes the grant. A check that hangs never
-        // gets here, so it cannot override real success evidence.
-        SpotifyAutomationEvidence.recordFailure(code: Int(status))
+        // A definite refusal must beat an older success in `state(for:)`.
+        SpotifyAutomationEvidence.recordProbe(status: status)
         // -1744: never asked, so the OS will still prompt.
         if status == OSStatus(errAEEventWouldRequireUserConsent) { return .needsGrant }
         // -600: Spotify is not running. Nothing to ask it, and no permission
