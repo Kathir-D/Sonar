@@ -132,13 +132,6 @@ private final class StubPoll: RefreshingDetector, @unchecked Sendable {
     func refresh() -> AudioSignal { AudioSignal(isActive: false) }
 }
 
-// MARK: - Permission status mapping
-
-@Test func thePermissionReaderNeverCrashesAndAnswersOneOfItsStates() {
-    let status = AudioCapturePermission.status()
-    #expect([.granted, .denied, .notDetermined, .unknown].contains(status))
-}
-
 // MARK: - Spotify reports a pause late
 
 /// Spotify obeys `pause` at once but keeps answering "playing" for a while

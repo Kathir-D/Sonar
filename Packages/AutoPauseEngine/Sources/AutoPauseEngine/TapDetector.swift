@@ -654,9 +654,20 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// because polling reads an app that merely keeps its output open - a
     /// video editor sitting idle - as loud, and would pause the music for as
     /// long as that app is open.
+    ///
+    /// Bounded like the sleep hold: a prompt dismissed without an answer stays
+    /// "not determined" for good, and an unbounded hold would leave Auto-Pause
+    /// doing nothing until relaunch. Past the limit it is treated as refused.
     public var captureAuthorizationPending: Bool {
-        captureAuthorization == .notDetermined
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_heardRealAudio, _captureAuthorization == .notDetermined,
+              let since = _pendingSince else { return false }
+        return Date().timeIntervalSince(since) < Self.pendingHoldLimit
     }
+
+    private var _pendingSince: Date?
+    private static let pendingHoldLimit: TimeInterval = 30
 
     public func start() {
         queue.async { [weak self] in
@@ -1585,6 +1596,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.lock()
         let previous = _captureAuthorization
         _captureAuthorization = fresh
+        if fresh != previous { _pendingSince = fresh == .notDetermined ? now : nil }
         lock.unlock()
         guard fresh != previous else { return }
         onDiagnostic?("system audio recording permission: \(previous.rawValue) -> \(fresh.rawValue)")

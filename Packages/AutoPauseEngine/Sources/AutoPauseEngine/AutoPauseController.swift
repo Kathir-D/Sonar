@@ -68,6 +68,10 @@ public final class AutoPauseController: @unchecked Sendable {
             queue.async { [weak self] in
                 self?.fusion.reset()
                 self?.candidateAnnounced = false
+                // A takeover belongs to the episode it happened in. Switched
+                // off, no tick reaches `.quiet` to clear it, so it would
+                // otherwise outlive the switch-off.
+                self?.suppressDuckUntilQuiet = false
             }
         }
     }
