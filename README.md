@@ -38,8 +38,14 @@ Update with `brew update && brew upgrade --cask sonar`. You can also grab the zi
 [releases page](https://github.com/Kathir-D/Sonar/releases), or build from source with
 `scripts/build-app.sh` (output in `dist/Sonar.app`).
 
-Sonar is ad-hoc signed, not notarized. If macOS blocks it, use **System Settings › Privacy &
-Security › Open Anyway**. Because of the ad-hoc signature, macOS asks for permissions again after
+Sonar is ad-hoc signed, not notarized. The Homebrew install removes the macOS quarantine flag
+for you. If macOS still blocks Sonar, run this command once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Sonar.app
+```
+
+Or use **System Settings › Privacy & Security › Open Anyway**. Because of the ad-hoc signature, macOS asks for permissions again after
 every update.
 
 ## Usage
