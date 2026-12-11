@@ -69,4 +69,14 @@ cask "sonar" do
     "~/Library/Logs/Sonar",
     "~/Library/Preferences/com.KathirD.sonar.plist",
   ]
+
+  # Fallback for when the postflight above stops running. Shown after every
+  # install and upgrade.
+  caveats <<~EOS
+    Sonar is ad-hoc signed, not notarized. The install removes the macOS
+    quarantine flag for you. If macOS still says Sonar cannot be opened,
+    run this command once:
+
+      xattr -dr com.apple.quarantine /Applications/Sonar.app
+  EOS
 end
