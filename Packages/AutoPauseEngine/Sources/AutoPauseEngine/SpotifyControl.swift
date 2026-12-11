@@ -242,8 +242,10 @@ public enum SpotifyAutomationEvidence {
     /// check keeps contradicting real events, every read confirms again. A
     /// confirmation that cannot answer (a hung Spotify can take the script's
     /// full 4 s, past the 3 s read deadline) records nothing, so the past
-    /// success stands. -1744 is never confirmed this way: a real send would
-    /// raise the consent prompt.
+    /// success stands; the overrun only sets off the app's usual timed-out
+    /// read handling. -1744 is never confirmed this way: a real send would
+    /// raise the consent prompt. The confirmation blocks, so call this off
+    /// the main thread.
     public static func recordProbe(
         status: Int32,
         at now: Date = Date(),
