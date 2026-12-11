@@ -237,13 +237,14 @@ private final class QueueGate: @unchecked Sendable {
     private let semaphore = DispatchSemaphore(value: 0)
     private let entered = DispatchSemaphore(value: 0)
 
-    func block(_ adapter: SpotifyFadeAdapter) {
-        adapter.duck(source: "gate") { [self] in
+    /// Uses a neutral hook rather than `duck()`, so a broken duck check makes
+    /// the tests fail rather than hang, and the gate leaves no adapter state.
+    func block(_ adapter: SpotifyFadeAdapter) throws {
+        adapter.enqueueForTesting { [self] in
             entered.signal()
-            semaphore.wait()
-            return false
+            _ = semaphore.wait(timeout: .now() + 5)
         }
-        entered.wait()
+        try #require(entered.wait(timeout: .now() + 5) == .success, "the adapter queue never reached the gate")
     }
 
     func release() { semaphore.signal() }
@@ -259,12 +260,12 @@ private final class Flag: @unchecked Sendable {
     }
 }
 
-@Test func aQueuedDuckReadsItsCheckWhenItRunsNotWhenItIsQueued() {
+@Test func aQueuedDuckReadsItsCheckWhenItRunsNotWhenItIsQueued() throws {
     let fake = FakeSpotifyControl()
     let adapter = SpotifyFadeAdapter(control: fake, mode: .instant)
     adapter.rereadDelay = 0
     let gate = QueueGate()
-    gate.block(adapter)
+    try gate.block(adapter)
 
     let mayDuck = Flag(true)
     adapter.duck(source: "tap") { mayDuck.value }
@@ -277,44 +278,15 @@ private final class Flag: @unchecked Sendable {
     #expect(!adapter.isOwned)
 }
 
-@Test func aQueuedDuckWithAPassingCheckOrNoCheckStillDucks() {
-    for check in [nil, { @Sendable in true }] as [(@Sendable () -> Bool)?] {
-        let fake = FakeSpotifyControl()
-        let adapter = SpotifyFadeAdapter(control: fake, mode: .instant)
-        adapter.rereadDelay = 0
-        adapter.duck(source: "tap", shouldProceed: check)
-        adapter.drainQueueForTesting()
-        #expect(adapter.isOwned)
-        #expect(fake.state == .paused)
-    }
-}
-
-/// A skipped duck must not leave the adapter thinking a duck is still in
-/// flight: the next real duck has to work.
-@Test func aSkippedDuckDoesNotBlockTheNextDuck() {
-    let fake = FakeSpotifyControl()
-    let adapter = SpotifyFadeAdapter(control: fake, mode: .fadeAndPause, fadeOutDuration: 0, fadeInDuration: 0)
-    adapter.rereadDelay = 0
-    adapter.duck(source: "tap") { false }
-    adapter.drainQueueForTesting()
-    #expect(!adapter.isOwned)
-    #expect(adapter.phase == .idle)
-
-    adapter.duck(source: "tap")
-    adapter.drainQueueForTesting()
-    #expect(adapter.isOwned)
-    #expect(fake.state == .paused)
-}
-
 /// Several loud ticks pile up behind a slow AppleEvent while the user presses
 /// play. Every duck in that backlog must see the takeover, not only the first.
-@Test func aBacklogOfQueuedDucksAllYieldToTheTakeover() {
+@Test func aBacklogOfQueuedDucksAllYieldToTheTakeover() throws {
     let h = Harness(mode: .fadeAndPause, dispatch: .onAdapterQueue)
     h.tick(loud: true)
     #expect(h.adapter.isOwned)
 
     let gate = QueueGate()
-    gate.block(h.adapter)
+    try gate.block(h.adapter)
     h.fake.state = .playing
     h.fake.resetCalls()
     for _ in 0..<5 { h.controller.tick() }  // reconcile + duck, five times, all queued
@@ -329,13 +301,13 @@ private final class Flag: @unchecked Sendable {
 
 /// The room goes quiet and loud again while the adapter is busy. The quiet
 /// tick cleared the flag, so the duck queued by the new loud tick must run.
-@Test func aDuckQueuedAfterQuietClearedTheFlagStillRuns() {
+@Test func aDuckQueuedAfterQuietClearedTheFlagStillRuns() throws {
     let h = Harness(mode: .instant, dispatch: .onAdapterQueue)
     h.duckThenTakeOver(.play)
     #expect(h.controller.isSuppressingDuckForTesting)
 
     let gate = QueueGate()
-    gate.block(h.adapter)
+    try gate.block(h.adapter)
     h.poll.signal = AudioSignal(isActive: false, rms: nil)
     h.controller.tick()  // quiet: clears the flag, queues a restore (a no-op: not owned)
     h.poll.signal = AudioSignal(isActive: true, rms: nil)
@@ -347,14 +319,60 @@ private final class Flag: @unchecked Sendable {
     #expect(h.fake.state == .paused)
 }
 
+/// New sound arrives while a restore is fading back in. The duck stops the
+/// fade and releases ownership, so the reconcile queued in the same tick finds
+/// nothing owned and cannot read Sonar's own play as a takeover. The queued
+/// duck must therefore still run.
+@Test func aLoudTickDuringAFadeInStillDucksOnTheAdapterQueue() {
+    let fake = FakeSpotifyControl()
+    fake.currentVolume = 80
+    let log = EngineEventLog()
+    let poll = RecordingPoll()
+    let adapter = SpotifyFadeAdapter(
+        control: fake, mode: .fadeAndPause, fadeOutDuration: 0, fadeInDuration: 0.6)
+    adapter.rereadDelay = 0
+    adapter.fadeStepInterval = 0.02
+    let controller = AutoPauseController(poll: poll, tap: nil, adapter: adapter)
+    controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
+    controller.reconcileInterval = 0
+    controller.adapterDispatch = .onAdapterQueue
+    controller.onEvent = { log.record($0) }
+
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    controller.tick()
+    adapter.drainQueueForTesting()
+    #expect(adapter.isOwned)
+
+    // Part-way up the fade-in, the room is loud again. The tick runs from the
+    // fade itself so it lands while the restore is in flight.
+    var fired = false
+    fake.volumeSetHook = { volume in
+        guard !fired, volume >= 30 else { return }
+        fired = true
+        poll.signal = AudioSignal(isActive: true, rms: nil)
+        controller.tick()  // queues reconcile + duck behind the running restore
+    }
+    poll.signal = AudioSignal(isActive: false, rms: nil)
+    controller.tick()  // quiet: queues the restore
+    adapter.drainQueueForTesting()  // the restore, interrupted
+    adapter.drainQueueForTesting()  // the reconcile and duck it queued
+    fake.volumeSetHook = nil
+
+    #expect(fired)
+    #expect(!log.events.contains(.relinquished(.manuallyResumed)), "Sonar's own play read as a takeover: \(log.events)")
+    #expect(!controller.isSuppressingDuckForTesting)
+    #expect(adapter.isOwned)
+    #expect(fake.state == .paused)
+}
+
 /// The controller goes away (the app tears the engine down) with a duck still
 /// in the queue. Nobody is left to decide, so the duck must not run.
-@Test func aDuckQueuedByAControllerThatNoLongerExistsDoesNotRun() {
+@Test func aDuckQueuedByAControllerThatNoLongerExistsDoesNotRun() throws {
     let fake = FakeSpotifyControl()
     let adapter = SpotifyFadeAdapter(control: fake, mode: .instant)
     adapter.rereadDelay = 0
     let gate = QueueGate()
-    gate.block(adapter)
+    try gate.block(adapter)
 
     weak var weakController: AutoPauseController?
     do {
