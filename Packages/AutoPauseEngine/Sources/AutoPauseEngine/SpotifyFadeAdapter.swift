@@ -108,14 +108,16 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// Carrying the real value across is what makes the next restore land on
     /// the user's volume again.
     private var _interruptedRestoreVolume: Int?
-    /// True when a fade-out lost its generation before it reached the pause,
-    /// so Spotify is still owned but still playing at a part-faded volume.
+    /// True when a duck lost its generation before it finished, so Spotify is
+    /// owned but not yet ducked: in Fade mode still playing at a part-faded
+    /// volume, in Mute-only mode with no ducked volume recorded.
     ///
-    /// A restore queued mid-fade bumps the generation and so cuts the fade
-    /// short. When a duck then supersedes that restore, the duck's own
-    /// `duckImpl` finds Spotify already owned. Without this flag it returned
-    /// at once and nobody finished the fade or pressed pause.
-    private var _fadeOutCutShort = false
+    /// A restore queued mid-duck bumps the generation and so cuts the duck
+    /// short. When a later duck supersedes that restore, its `duckImpl` finds
+    /// Spotify already owned. Without this flag it returned at once and nobody
+    /// finished the fade or pressed pause. When nothing supersedes the
+    /// restore, the restore reads the flag to know the playing state is ours.
+    private var _duckCutShort = false
 
     private var restoreInProgress: Bool {
         lock.lock()
@@ -373,12 +375,6 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         return _generation
     }
 
-    private func nextGeneration() {
-        lock.lock()
-        _generation &+= 1
-        lock.unlock()
-    }
-
     private func snapshot() -> (pid: pid_t?, volume: Int?, ducked: Int?, generation: UInt64) {
         lock.lock()
         defer { lock.unlock() }
@@ -390,7 +386,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _ownedPID = pid
         _ownedVolume = volume
         _duckedVolume = nil
-        _fadeOutCutShort = false
+        _duckCutShort = false
         lastSkipProbeAt = nil
         pausedAt = nil
         lock.unlock()
@@ -482,7 +478,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _duckedVolume = nil
         lastSkipProbeAt = nil
         pausedAt = nil
-        _fadeOutCutShort = false
+        _duckCutShort = false
         lock.unlock()
         onEvent?(.relinquished(reason))
         return reason
@@ -496,7 +492,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _duckedVolume = nil
         lastSkipProbeAt = nil
         pausedAt = nil
-        _fadeOutCutShort = false
+        _duckCutShort = false
         lock.unlock()
     }
 
@@ -504,12 +500,15 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         let duckStartedAt = Date()
         if isOwned {
             // Already ducked; ticks keep calling duck(). The exception is a
-            // fade-out that a superseded restore cut short: finish it.
-            guard takeFadeOutCutShort() else { return }
+            // duck that a superseded restore cut short: finish it.
+            guard takeDuckCutShort() else { return }
             // Same pid or hands off, as everywhere else: never pause a
-            // Spotify that restarted while the fade was cut short.
+            // Spotify that restarted while the duck was cut short.
             guard let pid = liveSpotifyPID(retries: 1) else {
-                relinquish(reason: .playerGone)
+                // Maybe only a moment's lookup miss: keep the duck for the
+                // next tick, as the normal path does. A Spotify that really
+                // quit is let go by the pid check in reconcile and restore.
+                markDuckCutShort()
                 return
             }
             guard pid == snapshot().pid else {
@@ -518,7 +517,18 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             }
             setDuckInProgress(true)
             defer { setDuckInProgress(false) }
-            fadeOutAndPause(generation: generation)
+            switch mode {
+            case .fadeAndPause:
+                fadeOutAndPause(generation: generation)
+            case .muteOnly:
+                muteAndRecord(generation: generation)
+            case .instant:
+                // Only reachable when the mode changed mid-duck.
+                setDuckedVolume(control.volume())
+                control.pause()
+                markPaused()
+                settle()
+            }
             return
         }
         // Do not re-probe Spotify on every tick. The engine calls this at 10 Hz
@@ -589,19 +599,14 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             settle()
             onDiagnostic?("duck: complete in \(Self.ms(since: duckStartedAt))ms")
         case .muteOnly:
-            setVolumeSync(0, generation: generation)
-            if generation == currentGeneration() {
-                setDuckedVolume(control.volume())
-            }
+            muteAndRecord(generation: generation)
         }
     }
 
     private func fadeOutAndPause(generation: UInt64) {
         fade(to: 0, over: fadeOutDuration, generation: generation)
         guard generation == currentGeneration() else {
-            lock.lock()
-            _fadeOutCutShort = true
-            lock.unlock()
+            markDuckCutShort()
             return
         }
         control.pause()
@@ -612,12 +617,33 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         }
     }
 
-    /// Reads and clears `_fadeOutCutShort`.
-    private func takeFadeOutCutShort() -> Bool {
+    private func muteAndRecord(generation: UInt64) {
+        setVolumeSync(0, generation: generation)
+        guard generation == currentGeneration() else {
+            markDuckCutShort()
+            return
+        }
+        setDuckedVolume(control.volume())
+    }
+
+    private func markDuckCutShort() {
+        lock.lock()
+        _duckCutShort = true
+        lock.unlock()
+    }
+
+    private var duckCutShort: Bool {
         lock.lock()
         defer { lock.unlock() }
-        let value = _fadeOutCutShort
-        _fadeOutCutShort = false
+        return _duckCutShort
+    }
+
+    /// Reads and clears `_duckCutShort`.
+    private func takeDuckCutShort() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = _duckCutShort
+        _duckCutShort = false
         return value
     }
 
@@ -650,7 +676,27 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             _ownedPID = nil
             _duckedVolume = nil
             pausedAt = nil
+            _duckCutShort = false
             lock.unlock()
+            onEvent?(.restored)
+            return
+        case .playing where duckCutShort:
+            // Our own duck was cut short before the pause, so "playing" is our
+            // doing, not the user's. Fade back in and report a completed
+            // cycle: a manual resume would tell the engine to hold off the
+            // next duck.
+            setRestoreInProgress(true)
+            defer { setRestoreInProgress(false) }
+            if mode == .fadeAndPause {
+                fade(to: owned.volume ?? 100, over: fadeInDuration, generation: generation)
+                guard generation == currentGeneration() else {
+                    handOverInterruptedRestore(volume: owned.volume)
+                    return
+                }
+            } else if let want = owned.volume {
+                control.setVolume(want)
+            }
+            releaseOwnership()
             onEvent?(.restored)
             return
         case .playing:
@@ -699,6 +745,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             _ownedPID = nil
             _duckedVolume = nil
             pausedAt = nil
+            _duckCutShort = false
             lock.unlock()
             onEvent?(.restored)
             return
@@ -714,6 +761,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _ownedPID = nil
         _duckedVolume = nil
         pausedAt = nil
+        _duckCutShort = false
         lock.unlock()
         onEvent?(.restored)
     }
@@ -726,6 +774,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         _ownedPID = nil
         _duckedVolume = nil
         pausedAt = nil
+        _duckCutShort = false
         _interruptedRestoreVolume = volume
         lock.unlock()
         onDiagnostic?("restore: interrupted by new sound, handing volume \(volume.map(String.init) ?? "?") to the next duck")
@@ -752,11 +801,11 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         let volume = control.volume()
         let state = settledPlayerState()
         lock.lock()
-        let fadeOutCutShort = _fadeOutCutShort
+        let duckCutShort = _duckCutShort
         lock.unlock()
         // A cut-short fade-out is still playing because of us: the duck that
         // superseded the restore is queued to finish it.
-        let ourOwnChange = duckInProgress || restoreInProgress || fadeOutCutShort
+        let ourOwnChange = duckInProgress || restoreInProgress || duckCutShort
         if state == .playing, !ourOwnChange, mode != .muteOnly {
             restoreVolumeIfUntouched(ownedVolume: owned.volume, duckedVolume: owned.ducked)
             relinquish(reason: .manuallyResumed)

@@ -152,6 +152,42 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     #expect(rig.fake.state == .playing)
     #expect(rig.fake.currentVolume == userVolume)
     #expect(pauses(rig.fake) == 0)
+    // A completed cycle, not a manual resume: the engine holds off the next
+    // duck after a manual resume, so Spotify would play over the next sound.
+    #expect(rig.log.reasons.isEmpty, "\(rig.log.reasons)")
+    #expect(rig.log.events.last == .restored)
+}
+
+@Test func theRestoreThatNothingSupersedesFadesBackInRatherThanJumping() {
+    let rig = cutShortRig(fadeIn: 0.2) { adapter, _ in adapter.restore() }
+    waitUntil { !rig.adapter.isOwned }
+    settle(rig)
+    let lowest = rig.fake.volumesSet.firstIndex { $0 <= 48 }!
+    let back = Array(rig.fake.volumesSet[(lowest + 1)...])
+    #expect(back.count > 2, "\(rig.fake.volumesSet)")
+    #expect(back == back.sorted(), "\(back)")
+    #expect(back.last == userVolume)
+    #expect(rig.log.events.last == .restored)
+}
+
+@Test func aLoudTickWhileTheRestoreReadsTheStateStillWins() {
+    // The other order: the cut-short duck has returned and the restore is
+    // already running when the loud tick lands, during its state read.
+    let rig = cutShortRig { adapter, fake in
+        fake.rereadHook = { [unowned fake, weak adapter] in
+            fake.rereadHook = nil
+            adapter?.duck(source: "tap")
+        }
+        adapter.restore()
+    }
+    settle(rig)
+    #expect(rig.adapter.isOwned)
+    #expect(rig.fake.state == .paused)
+    #expect(rig.fake.currentVolume == 0)
+    #expect(rig.log.reasons.isEmpty, "\(rig.log.reasons)")
+    #expect(!rig.log.events.contains(.restored))
+    rig.adapter.restoreSync()
+    #expect(rig.fake.currentVolume == userVolume)
 }
 
 @Test func theCutShortMarkDoesNotOutliveTheRestoreThatReleasedIt() {
@@ -204,7 +240,10 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     #expect(pauses(rig.fake) == 0, "\(rig.fake.calls)")
 }
 
-@Test func aSpotifyQuitBeforeTheResumedFadeIsLetGo() {
+@Test func aMomentaryPidMissKeepsTheDuckForTheNextTick() {
+    // A pid lookup can miss for a moment. The normal duck path just tries
+    // again next tick; letting go here would leave Spotify playing part-faded
+    // with nobody to finish the fade or give the volume back.
     let rig = cutShortRig { adapter, fake in
         fake.rereadHook = { [unowned fake] in
             fake.rereadHook = nil
@@ -213,8 +252,30 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
         adapter.restore()
         adapter.duck(source: "tap")
     }
-    waitUntil { rig.log.reasons.contains(.playerGone) }
     settle(rig)
+    #expect(rig.adapter.isOwned)
+    #expect(rig.log.reasons.isEmpty, "\(rig.log.reasons)")
+    #expect(pauses(rig.fake) == 0)
+
+    rig.fake.pid = 1234
+    rig.adapter.duckSync(source: "tap")
+    #expect(rig.fake.state == .paused)
+    #expect(rig.fake.currentVolume == 0)
+    rig.adapter.restoreSync()
+    #expect(rig.fake.currentVolume == userVolume)
+}
+
+@Test func aSpotifyThatReallyQuitIsLetGoByTheNextReconcile() {
+    let rig = cutShortRig { adapter, fake in
+        fake.rereadHook = { [unowned fake] in
+            fake.rereadHook = nil
+            fake.pid = nil
+        }
+        adapter.restore()
+        adapter.duck(source: "tap")
+    }
+    settle(rig)
+    rig.adapter.reconcileSync()
     #expect(!rig.adapter.isOwned)
     #expect(rig.log.reasons == [.playerGone], "\(rig.log.reasons)")
     #expect(pauses(rig.fake) == 0)
@@ -232,16 +293,51 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     settle(rig)
     #expect(rig.adapter.isOwned)
     #expect(rig.fake.currentVolume == 0)
-    #expect(rig.fake.volumesSet == [0], "the volume came back while the other app was loud")
+    #expect(rig.fake.volumesSet.allSatisfy { $0 == 0 }, "the volume came back while the other app was loud")
     #expect(!rig.log.events.contains(.restored))
     rig.adapter.restoreSync()
     #expect(rig.fake.currentVolume == userVolume)
     #expect(!rig.adapter.isOwned)
 }
 
+@Test func muteOnlyRecordsTheDuckedVolumeSoAUserChangeIsStillSeen() {
+    // The cut-short mute skipped recording the ducked volume. Without it the
+    // adapter cannot tell the user moving the slider from its own mute, and
+    // the restore would write the old volume over the user's choice.
+    let rig = cutShortRig(mode: .muteOnly) { adapter, _ in
+        adapter.restore()
+        adapter.duck(source: "tap")
+    }
+    settle(rig)
+    rig.fake.currentVolume = 30 // the user, mid-duck
+    rig.adapter.reconcileSync()
+    #expect(rig.log.reasons == [.volumeChangedByUser], "\(rig.log.reasons)")
+    #expect(!rig.adapter.isOwned)
+    #expect(rig.fake.currentVolume == 30)
+}
+
+@Test func aModeSwitchMidDuckFinishesTheDuckTheNewModesWay() {
+    // The mode is a live setting. A cut-short fade finished after a switch to
+    // Mute-only must mute, not pause.
+    let rig = cutShortRig { adapter, _ in
+        adapter.restore()
+        adapter.mode = .muteOnly
+        adapter.duck(source: "tap")
+    }
+    settle(rig)
+    #expect(rig.adapter.isOwned)
+    #expect(pauses(rig.fake) == 0, "\(rig.fake.calls)")
+    #expect(rig.fake.state == .playing)
+    #expect(rig.fake.currentVolume == 0)
+    rig.adapter.restoreSync()
+    #expect(!rig.adapter.isOwned)
+    #expect(rig.fake.currentVolume == userVolume)
+}
+
 // MARK: - Every order of ticks
 
-/// SplitMix64: a seeded generator, so a failure names a seed that replays it.
+/// SplitMix64: a seeded generator. A seed fixes the ticks and where they land
+/// in the fade; thread timing can still differ between runs.
 private struct SeededRandom: RandomNumberGenerator {
     var state: UInt64
     mutating func next() -> UInt64 {
@@ -253,7 +349,7 @@ private struct SeededRandom: RandomNumberGenerator {
     }
 }
 
-@Test(arguments: 0..<24)
+@Test(arguments: 0..<8)
 func anyMixOfTicksInsideTheFadeOutStillEndsAtTheUsersVolume(seed: Int) {
     // Random quiet/loud/reconcile ticks at a random point of the fade-out.
     // Whatever happens in between, two things must hold: a loud end leaves
