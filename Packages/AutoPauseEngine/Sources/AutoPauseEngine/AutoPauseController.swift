@@ -230,6 +230,14 @@ public final class AutoPauseController: @unchecked Sendable {
         suppressDuckUntilQuiet = false
     }
 
+    /// Test hook: the takeover suppression flag.
+    var isSuppressingDuckForTesting: Bool { suppressDuckUntilQuiet }
+
+    /// Test hook: returns after all work queued on the engine queue has run.
+    func drainEngineQueueForTesting() {
+        queue.sync {}
+    }
+
     /// One engine tick. Public + synchronous for tests.
     public func tick() {
         // The engine queue is a GCD worker thread, and the poll scan plus the

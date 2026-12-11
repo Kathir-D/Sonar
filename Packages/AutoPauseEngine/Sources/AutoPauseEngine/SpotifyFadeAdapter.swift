@@ -263,6 +263,11 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         }
     }
 
+    /// Test hook: returns after all work queued before this call has run.
+    func drainQueueForTesting() {
+        queue.sync {}
+    }
+
     /// Synchronous variants for tests (run on the calling thread).
     public func duckSync(source: String) {
         duckImpl(source: source, generation: currentGeneration())

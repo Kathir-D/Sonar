@@ -144,13 +144,8 @@ private func duckedController(
     fake.resetCalls()
     controller.tick()  // queues reconcile, then duck
 
-    let deadline = Date().addingTimeInterval(2)
-    while Date() < deadline, !log.events.contains(.relinquished(.manuallyResumed)) {
-        Thread.sleep(forTimeInterval: 0.01)
-    }
+    controller.adapter.drainQueueForTesting()
     #expect(log.events.contains(.relinquished(.manuallyResumed)), "got \(log.events)")
-    // Let the duck that was queued behind the reconcile run.
-    Thread.sleep(forTimeInterval: 0.3)
     #expect(!fake.calls.contains("pause"), "queued duck overrode the user's play: \(fake.calls)")
     #expect(fake.state == .playing)
     #expect(!controller.adapter.isOwned)
