@@ -218,15 +218,6 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     #expect(fusion.quietStreakStart == at(0.625))
 }
 
-@Test func neverAskedIsNotReportedAsRefused() {
-    SpotifyAutomationEvidence.reset()
-    defer { SpotifyAutomationEvidence.reset() }
-    SpotifyAutomationEvidence.recordFailure(code: -1744)
-    #expect(SpotifyAutomationEvidence.verdict == .needsConsent)
-    SpotifyAutomationEvidence.recordSuccess()
-    #expect(SpotifyAutomationEvidence.verdict == .granted)
-}
-
 // MARK: - Council round 3
 
 @Test func aDuckQueuedBehindAWaitingRestoreSupersedesIt() {

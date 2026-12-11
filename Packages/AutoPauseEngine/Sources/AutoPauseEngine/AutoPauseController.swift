@@ -97,7 +97,8 @@ public final class AutoPauseController: @unchecked Sendable {
     /// slow" from the outside.
     public var onDiagnostic: (@Sendable (String) -> Void)?
 
-    private let queue = DispatchQueue(label: "sonar.autopause-engine")
+    /// Internal, not private, so tests can run a tick on it and drain it.
+    let queue = DispatchQueue(label: "sonar.autopause-engine")
     private var timer: DispatchSourceTimer?
     private var tapIsUsable = true
     private var lastReconcileAt: Date?
@@ -230,6 +231,24 @@ public final class AutoPauseController: @unchecked Sendable {
         suppressDuckUntilQuiet = false
     }
 
+    /// Hand back anything Auto-Pause paused, for a switch-off.
+    ///
+    /// Runs on the engine queue, so it waits for a tick already in flight.
+    /// That tick can have passed its `enabled` checks before the switch-off
+    /// (or, off-then-on fast, see `enabled` true again) and dispatched a duck.
+    /// Queued from the caller's thread, the restore could land before that
+    /// duck on the adapter queue; the duck then superseded it, and no tick was
+    /// left to undo the pause. Queued from here, it always comes after.
+    public func restoreAfterSwitchOff() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            switch self.adapterDispatch {
+            case .onEngineQueue: self.adapter.restoreSync()
+            case .onAdapterQueue: self.adapter.restore()
+            }
+        }
+    }
+
     /// Test hook: the takeover suppression flag.
     var isSuppressingDuckForTesting: Bool { suppressDuckUntilQuiet }
 
@@ -357,10 +376,11 @@ public final class AutoPauseController: @unchecked Sendable {
                     candidateAnnounced = true
                     onEvent?(.candidate(source: source))
                 }
-                // Re-checked here: a tick already past the guard at the top must
-                // not duck after Auto-Pause was switched off (the switch-off's
-                // one-shot restore would then be superseded with no tick left
-                // to undo the pause).
+                // Re-checked here so a tick already past the guard at the top
+                // does not duck needlessly after a switch-off. This guard alone
+                // does not close the race (off then on passes it); the
+                // switch-off restore is safe because `restoreAfterSwitchOff`
+                // queues it behind this tick.
                 guard enabled else { return }
                 switch adapterDispatch {
                 case .onEngineQueue: adapter.duckSync(source: source)
