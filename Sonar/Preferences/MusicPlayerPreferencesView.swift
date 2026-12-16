@@ -21,11 +21,12 @@ struct MusicPlayerPreferencesView: View {
                             Image(systemName: "checkmark")
                                 .foregroundStyle(.secondary)
                         }
+                        Toggle("Hide Spotify on playing", isOn: $model.hideSpotifyOnPlay)
                     } header: {
                         Text("Music Player")
                     } footer: {
                         Text(
-                            "Sonar is Spotify-only and always uses Spotify (same AppleScript contract covers the regular app and headless-spotify)."
+                            "Sonar is Spotify-only and always uses Spotify (same AppleScript contract covers the regular app and headless-spotify). When \"Hide Spotify on playing\" is enabled, clicking Play while Spotify is closed launches it in the background without displaying its window."
                         )
                     }
                 }

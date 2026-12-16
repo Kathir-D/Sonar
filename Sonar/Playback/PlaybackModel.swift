@@ -67,7 +67,8 @@ struct PlaybackInfo {
 
 protocol MusicPlayerController {
     func fetchNowPlayingInfo() -> PlaybackInfo?
-    func togglePlayPause()
+    @discardableResult
+    func togglePlayPause(onAsyncLaunchComplete: (() -> Void)?) -> Bool
     func skipForward()
     func skipBack()
     func updatePlaybackPosition(to seconds: Double)
@@ -75,6 +76,12 @@ protocol MusicPlayerController {
     func toggleLiked()
     func likeTrack()
     func unlikeTrack()
+}
+
+extension MusicPlayerController {
+    func togglePlayPause() {
+        _ = togglePlayPause(onAsyncLaunchComplete: nil)
+    }
 }
 
 class PlaybackModel: ObservableObject {
@@ -186,15 +193,26 @@ class PlaybackModel: ObservableObject {
     }
 
     func togglePlayPause() {
-        // Execute the command first
-        controller.togglePlayPause()
-        
+        let startedAsyncLaunch = controller.togglePlayPause { [weak self] in
+            DispatchQueue.main.async {
+                self?.fetchInfo()
+            }
+        }
+
+        if startedAsyncLaunch {
+            DispatchQueue.main.async {
+                self.isPlaying = true
+                self.notifyModelUpdate()
+            }
+            return
+        }
+
         // Small delay to allow the music player to process, then update UI
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             self.isPlaying.toggle()
             self.notifyModelUpdate()
         }
-        
+
         delayedFetch()
     }
 
