@@ -94,7 +94,7 @@ private func freshTap() -> TapDetector {
     #expect(tap.format == nil)
 }
 
-@Test func constructingATapRegistersNoAggregateDevice() {
+@Test(.tags(.liveSystem)) func constructingATapRegistersNoAggregateDevice() {
     // The aggregate is a real device in the user's audio system, so building
     // one is a side effect a test must never cause. Constructing the detector
     // does not: the tap is only built in `start()`, and even then a private
@@ -105,7 +105,7 @@ private func freshTap() -> TapDetector {
     #expect(countSonarAggregates() == before, "constructing a detector created a HAL device")
 }
 
-@Test func aSonarAggregateLeftBehindAlwaysHasInputStreams() {
+@Test(.tags(.liveSystem)) func aSonarAggregateLeftBehindAlwaysHasInputStreams() {
     // The regression behind the bug, as an invariant on the *machine's own*
     // devices: an aggregate built without a tap list has no input stream at
     // all, which is exactly why the tap delivered nothing. A zero-stream
@@ -121,7 +121,7 @@ private func freshTap() -> TapDetector {
     #expect(leaked.isEmpty, "zero-stream Sonar aggregates present: \(leaked.map(deviceName))")
 }
 
-@Test func everyAggregateOnThisMachineAnswersTheTapListProperty() {
+@Test(.tags(.liveSystem)) func everyAggregateOnThisMachineAnswersTheTapListProperty() {
     // Whatever aggregates exist must be identifiable as aggregates, which is
     // what lets `purgeStaleAggregates` sweep them by name. If the property
     // were absent, the sweep would silently stop finding its own leftovers and
@@ -195,12 +195,15 @@ private func freshTap() -> TapDetector {
 
 // MARK: - Hardware-gated liveness, off by default
 
-@Test func aStartedTapEventuallyEitherCapturesOrReportsUnavailable() {
+@Test(
+    .tags(.hardware),
+    .enabled(if: ProcessInfo.processInfo.environment["SONAR_TAP_SMOKE"] != nil, "set SONAR_TAP_SMOKE=1 to run")
+)
+func aStartedTapEventuallyEitherCapturesOrReportsUnavailable() {
     // This is the liveness probe the permission model depends on: "truth is
     // the tap receiving buffers, never the preflight flag". It is opt-in
     // because it needs a permission grant and a real device, and the suite has
     // to pass in CI with nothing granted.
-    guard ProcessInfo.processInfo.environment["SONAR_TAP_SMOKE"] != nil else { return }
     let tap = TapDetector()
     tap.onDiagnostic = { _ in }
     tap.start()
@@ -223,11 +226,14 @@ private func freshTap() -> TapDetector {
     tap.stop()
 }
 
-@Test func aStartedTapWithPermissionDeliversRealAudioWhenSomethingIsPlaying() {
+@Test(
+    .tags(.hardware),
+    .enabled(if: ProcessInfo.processInfo.environment["SONAR_TAP_AUDIO"] != nil, "set SONAR_TAP_AUDIO=1 to run")
+)
+func aStartedTapWithPermissionDeliversRealAudioWhenSomethingIsPlaying() {
     // Opt-in, and only meaningful with the permission granted *and* something
     // actually making sound. It asserts the property the whole tap exists for:
     // the measured RMS tracks the room rather than reading zero forever.
-    guard ProcessInfo.processInfo.environment["SONAR_TAP_AUDIO"] != nil else { return }
     let tap = TapDetector()
     tap.start()
     let deadline = Date().addingTimeInterval(15)
