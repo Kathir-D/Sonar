@@ -4,7 +4,7 @@ import Foundation
 class MusicPlayerPreferencesModel: ObservableObject {
     @Published var preferredMusicApp: PreferredPlayer {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 preferredMusicApp.rawValue,
                 forKey: "musicPlayer.preferredMusicApp"
             )
@@ -13,7 +13,7 @@ class MusicPlayerPreferencesModel: ObservableObject {
 
     @Published var likingEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 likingEnabled,
                 forKey: "musicPlayer.likingEnabled"
             )
@@ -22,7 +22,7 @@ class MusicPlayerPreferencesModel: ObservableObject {
 
     @Published var spotifyClientID: String? {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 spotifyClientID,
                 forKey: "spotify.clientID"
             )
@@ -31,15 +31,26 @@ class MusicPlayerPreferencesModel: ObservableObject {
 
     @Published var longFormTitleStyle: LongFormTitleStyle {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 longFormTitleStyle.rawValue,
                 forKey: "spotify.longFormTitleStyle"
             )
         }
     }
 
-    init() {
-        let defaults = UserDefaults.standard
+    @Published var hideSpotifyOnPlay: Bool {
+        didSet {
+            defaults.set(
+                hideSpotifyOnPlay,
+                forKey: "spotify.hideOnPlay"
+            )
+        }
+    }
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
 
         if let rawValue = defaults.string(
             forKey: "musicPlayer.preferredMusicApp"
@@ -72,5 +83,8 @@ class MusicPlayerPreferencesModel: ObservableObject {
         } else {
             longFormTitleStyle = .titleOnly
         }
+
+        hideSpotifyOnPlay =
+            defaults.object(forKey: "spotify.hideOnPlay") as? Bool ?? false
     }
 }

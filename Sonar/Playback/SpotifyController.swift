@@ -1,5 +1,126 @@
+import AppKit
+import CoreGraphics
 import Foundation
 import SwiftUI
+
+struct SpotifyHiddenLaunchEnvironment {
+    var isSpotifyRunning: () -> Bool
+    var isSpotifyHidden: () -> Bool
+    var isFinishedLaunching: () -> Bool
+    var hideSpotify: () -> Bool
+    var hasVisibleWindow: () -> Bool
+    var launchBackground: (@escaping (Bool) -> Void) -> Void
+    var playWhenReady: () -> Bool
+    var runScript: (String) -> String?
+    var pollInterval: TimeInterval = 0.05
+    var startupTimeout: TimeInterval = 10.0
+    var playProbeInterval: TimeInterval = 0.25
+    var postPlaySuppressionDuration: TimeInterval = 2.0
+
+    static let spotifyBundleID = "com.spotify.client"
+
+    static var live: SpotifyHiddenLaunchEnvironment {
+        SpotifyHiddenLaunchEnvironment(
+            isSpotifyRunning: {
+                !NSRunningApplication.runningApplications(
+                    withBundleIdentifier: spotifyBundleID
+                ).isEmpty
+            },
+            isSpotifyHidden: {
+                let apps = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: spotifyBundleID
+                )
+                return !apps.isEmpty && apps.allSatisfy { $0.isHidden }
+            },
+            isFinishedLaunching: {
+                NSRunningApplication.runningApplications(
+                    withBundleIdentifier: spotifyBundleID
+                ).first?.isFinishedLaunching == true
+            },
+            hideSpotify: {
+                let apps = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: spotifyBundleID
+                )
+                guard !apps.isEmpty else { return false }
+                var allHidden = true
+                for app in apps {
+                    if !app.hide() {
+                        allHidden = false
+                    }
+                }
+                return allHidden
+            },
+            hasVisibleWindow: {
+                let pids = Set(
+                    NSRunningApplication.runningApplications(
+                        withBundleIdentifier: spotifyBundleID
+                    ).map(\.processIdentifier)
+                )
+                guard !pids.isEmpty,
+                    let infoList = CGWindowListCopyWindowInfo(
+                        [.optionOnScreenOnly, .excludeDesktopElements],
+                        kCGNullWindowID
+                    ) as? [[String: Any]]
+                else {
+                    return false
+                }
+                return infoList.contains { info in
+                    guard
+                        let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+                        pids.contains(ownerPID),
+                        let layer = info[kCGWindowLayer as String] as? Int,
+                        layer == 0
+                    else {
+                        return false
+                    }
+                    return true
+                }
+            },
+            launchBackground: { completion in
+                guard
+                    let url = NSWorkspace.shared.urlForApplication(
+                        withBundleIdentifier: spotifyBundleID
+                    )
+                else {
+                    completion(false)
+                    return
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                config.hides = true
+                config.addsToRecentItems = false
+                NSWorkspace.shared.openApplication(at: url, configuration: config) {
+                    app,
+                    error in
+                    DispatchQueue.main.async {
+                        _ = app?.hide()
+                        completion(app != nil && error == nil)
+                    }
+                }
+            },
+            playWhenReady: {
+                let script = """
+                    tell application "Spotify"
+                        if it is running then
+                            if player state is not playing then
+                                play
+                            end if
+                            return player state as string
+                        else
+                            return "NOT_RUNNING"
+                        end if
+                    end tell
+                    """
+                guard let output = runAppleScript(script) else { return false }
+                return output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == "playing"
+            },
+            runScript: { script in
+                runAppleScript(script)
+            }
+        )
+    }
+}
 
 class SpotifyController: MusicPlayerController {
     // Guards the mutable bookkeeping below. `fetchNowPlayingInfo()` runs on
@@ -14,6 +135,9 @@ class SpotifyController: MusicPlayerController {
     private var pendingLongFormFetches = Set<String>()
 
     private let preferences: MusicPlayerPreferencesModel
+    private let environment: SpotifyHiddenLaunchEnvironment
+    private var isHiddenLaunchInFlight = false
+    private var pendingLaunchCompletions: [() -> Void] = []
 
     // MARK: - Shared-state accessors
 
@@ -68,8 +192,12 @@ class SpotifyController: MusicPlayerController {
         stateLock.unlock()
     }
 
-    init(preferences: MusicPlayerPreferencesModel) {
+    init(
+        preferences: MusicPlayerPreferencesModel,
+        environment: SpotifyHiddenLaunchEnvironment = .live
+    ) {
         self.preferences = preferences
+        self.environment = environment
     }
 
     func fetchNowPlayingInfo() -> PlaybackInfo? {
@@ -179,9 +307,126 @@ class SpotifyController: MusicPlayerController {
         )
     }
 
-    func togglePlayPause() {
-        let state = fetchNowPlayingInfo()?.isPlaying == true ? "pause" : "play"
-        _ = runAppleScript("tell application \"Spotify\" to \(state)")
+    @discardableResult
+    func togglePlayPause(onAsyncLaunchComplete: (() -> Void)? = nil) -> Bool {
+        if isHiddenLaunchInFlight {
+            launchHiddenAndPlay(completion: onAsyncLaunchComplete)
+            return true
+        }
+
+        if !environment.isSpotifyRunning() {
+            if preferences.hideSpotifyOnPlay {
+                launchHiddenAndPlay(completion: onAsyncLaunchComplete)
+                return true
+            }
+            _ = environment.runScript("tell application \"Spotify\" to play")
+            return false
+        }
+
+        let currentState = environment.runScript("""
+            tell application "Spotify"
+                if it is running then
+                    return (player state is playing) as string
+                else
+                    return "false"
+                end if
+            end tell
+            """)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let command = (currentState == "true") ? "pause" : "play"
+        _ = environment.runScript("tell application \"Spotify\" to \(command)")
+        return false
+    }
+
+    private func launchHiddenAndPlay(completion: (() -> Void)?) {
+        if let completion {
+            pendingLaunchCompletions.append(completion)
+        }
+        guard !isHiddenLaunchInFlight else { return }
+        isHiddenLaunchInFlight = true
+
+        environment.launchBackground { [weak self] started in
+            let handleStart = {
+                guard let self else { return }
+                guard started else {
+                    self.finishHiddenLaunch(notifyCompletions: true)
+                    return
+                }
+
+                let launchStartedAt = Date()
+                var lastPlayProbeAt = Date.distantPast
+                var didSendPlay = false
+                var playSucceededAt: Date?
+
+                func tick() {
+                    guard self.isHiddenLaunchInFlight else { return }
+                    let now = Date()
+
+                    if self.environment.isSpotifyRunning(),
+                        !self.environment.isSpotifyHidden()
+                            || self.environment.hasVisibleWindow()
+                    {
+                        _ = self.environment.hideSpotify()
+                    }
+
+                    if !didSendPlay {
+                        if self.environment.isFinishedLaunching(),
+                            now.timeIntervalSince(lastPlayProbeAt)
+                                >= self.environment.playProbeInterval
+                        {
+                            lastPlayProbeAt = now
+                            if self.environment.playWhenReady() {
+                                didSendPlay = true
+                                playSucceededAt = now
+                                _ = self.environment.hideSpotify()
+                                self.drainPendingLaunchCompletions()
+                            }
+                        } else if now.timeIntervalSince(launchStartedAt)
+                            >= self.environment.startupTimeout
+                        {
+                            self.finishHiddenLaunch(notifyCompletions: true)
+                            return
+                        }
+                    } else if let playSucceededAt,
+                        now.timeIntervalSince(playSucceededAt)
+                            >= self.environment.postPlaySuppressionDuration
+                    {
+                        self.finishHiddenLaunch(notifyCompletions: false)
+                        return
+                    }
+
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + self.environment.pollInterval
+                    ) {
+                        tick()
+                    }
+                }
+
+                tick()
+            }
+
+            if Thread.isMainThread {
+                handleStart()
+            } else {
+                DispatchQueue.main.async(execute: handleStart)
+            }
+        }
+    }
+
+    private func drainPendingLaunchCompletions() {
+        let completions = pendingLaunchCompletions
+        pendingLaunchCompletions.removeAll()
+        for completion in completions {
+            completion()
+        }
+    }
+
+    private func finishHiddenLaunch(notifyCompletions: Bool) {
+        isHiddenLaunchInFlight = false
+        if notifyCompletions {
+            drainPendingLaunchCompletions()
+        } else {
+            pendingLaunchCompletions.removeAll()
+        }
     }
 
     func skipForward() {
