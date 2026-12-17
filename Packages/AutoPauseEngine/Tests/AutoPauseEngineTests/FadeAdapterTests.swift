@@ -2,65 +2,6 @@ import Foundation
 import Testing
 @testable import AutoPauseEngine
 
-/// Scriptable fake: no AppleScript, no Spotify. Records every call.
-final class FakeSpotifyControl: SpotifyControl, @unchecked Sendable {
-    var state: SpotifyPlayerState = .playing
-    var transportFails = false
-    var currentVolume = 70
-    var pid: pid_t? = 1234
-    var calls: [String] = []
-    var volumesSet: [Int] = []
-    var rereadHook: (() -> Void)?
-    /// Fired from inside `setVolume`, i.e. from the middle of a fade. This is
-    /// the only hook that can land while a fade is in flight, which is what
-    /// the generation-token tests need.
-    var volumeSetHook: ((Int) -> Void)?
-    /// Models an unreadable `sound volume` (an AppleScript timeout, or a
-    /// Spotify that answered with something unparseable). `nil` is not the same
-    /// as "the volume is 0", and the adapter has to tell them apart: a nil read
-    /// is a transport problem, never a user moving the slider.
-    var volumeUnreadable = false
-
-    func playerState() -> SpotifyPlayerState? {
-        calls.append("state")
-        rereadHook?()
-        return transportFails ? nil : state
-    }
-
-    func volume() -> Int? {
-        calls.append("getVolume")
-        return volumeUnreadable ? nil : currentVolume
-    }
-
-    func setVolume(_ value: Int) {
-        let v = min(100, max(0, value))
-        calls.append("setVolume(\(v))")
-        volumesSet.append(v)
-        currentVolume = v
-        volumeSetHook?(v)
-    }
-
-    func play() {
-        calls.append("play")
-        state = .playing
-    }
-
-    func pause() {
-        calls.append("pause")
-        state = .paused
-    }
-
-    func spotifyPID() -> pid_t? {
-        calls.append("pid")
-        return pid
-    }
-
-    func resetCalls() {
-        calls = []
-        volumesSet = []
-    }
-}
-
 private func instantAdapter(_ fake: FakeSpotifyControl) -> SpotifyFadeAdapter {
     let adapter = SpotifyFadeAdapter(control: fake, mode: .instant)
     adapter.rereadDelay = 0

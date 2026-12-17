@@ -14,7 +14,7 @@ import Testing
 /// the comment says which way to flip them.
 ///
 /// No AppleScript, no Spotify, no real sleep: `FakeSpotifyControl` (in
-/// `FadeAdapterTests.swift`) is a pure recorder, and every delay the adapter
+/// `TestSupport/FakeSpotifyControl.swift`) is a pure recorder, and every delay the adapter
 /// would have slept on is set to zero.
 
 /// Collects `AdapterEvent`s. The adapter hands these to a `@Sendable` closure
