@@ -257,6 +257,14 @@ public final class AutoPauseController: @unchecked Sendable {
         queue.sync {}
     }
 
+    /// Test hook: returns when the engine queue and the adapter queue are
+    /// both idle. Engine work goes first, because it can queue adapter work;
+    /// adapter work never queues engine work.
+    func waitUntilIdleForTesting() {
+        queue.sync {}
+        adapter.waitUntilIdleForTesting()
+    }
+
     /// One engine tick. Public + synchronous for tests.
     public func tick() {
         // The engine queue is a GCD worker thread, and the poll scan plus the
