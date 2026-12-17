@@ -38,11 +38,10 @@ private func makeController(
     return controller
 }
 
-/// Wait for everything already queued: engine work first (it can queue adapter
-/// work), then the adapter queue.
+/// Wait for everything queued: engine work first (it can queue adapter work),
+/// then the adapter queue.
 private func settle(_ controller: AutoPauseController) {
-    controller.queue.sync {}
-    controller.adapter.queue.sync {}
+    controller.waitUntilIdleForTesting()
 }
 
 /// What `SonarEngineHost.apply` does on a switch-off. Keep in sync with it.
@@ -119,7 +118,7 @@ func switchingOffWhileDuckedPlaysTheMusicAgain(dispatch: AdapterDispatch) {
     #expect(!fake.calls.contains("play"), "switch-off pressed play: \(fake.calls)")
 }
 
-@Test func aSwitchOffQueuedBehindABusyTickWaitsForIt() {
+@Test func aSwitchOffQueuedBehindABusyTickWaitsForIt() throws {
     // A tick is stuck mid-way (a slow detector scan) when the user switches
     // off and on from another thread. The restore must not overtake the tick:
     // it has to sit behind it on the engine queue, or the tick's duck lands
@@ -131,10 +130,10 @@ func switchingOffWhileDuckedPlaysTheMusicAgain(dispatch: AdapterDispatch) {
     let releaseTick = DispatchSemaphore(value: 0)
     poll.onRefresh.value = {
         tickEntered.signal()
-        releaseTick.wait()
+        _ = releaseTick.wait(timeout: .now() + 5)
     }
     controller.queue.async { controller.tick() }
-    tickEntered.wait()
+    try #require(tickEntered.wait(timeout: .now() + 5) == .success, "the tick never started")
 
     // Switch-off lands while the tick is blocked, and Auto-Pause is turned
     // back on before the tick resumes, so the tick still ducks.

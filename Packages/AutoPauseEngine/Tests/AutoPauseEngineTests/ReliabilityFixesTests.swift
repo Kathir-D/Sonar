@@ -3,8 +3,8 @@ import Testing
 @testable import AutoPauseEngine
 
 // Regression tests for the auto-pause reliability fixes (Resolve editing
-// session that "did nothing"). Timestamps are injected; no sleeps except in the
-// adapter test, which has to cross the adapter's real serial queue.
+// session that "did nothing"). Timestamps are injected. Adapter tests wait for
+// the adapter's serial queue with `waitUntilIdleForTesting()`, not a sleep.
 
 private let epoch = Date(timeIntervalSince1970: 5_000)
 private func at(_ s: TimeInterval) -> Date { epoch.addingTimeInterval(s) }
@@ -85,10 +85,7 @@ private func speechLikeRun(gapTolerance: TimeInterval, trigger: TimeInterval) ->
         adapter.duck(source: "tap")
     }
     adapter.restore()
-    let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline, !(fired.value && adapter.isOwned && fake.state == .paused && fake.currentVolume == 0) {
-        Thread.sleep(forTimeInterval: 0.02)
-    }
+    adapter.waitUntilIdleForTesting()
     #expect(fired.value)
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
@@ -238,8 +235,7 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     adapter.reconcile()          // occupies the queue first
     adapter.restore()            // queued, generation captured now
     adapter.duck(source: "tap")  // lands before the restore runs
-    let deadline = Date().addingTimeInterval(2)
-    while Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+    adapter.waitUntilIdleForTesting()
     #expect(!fake.calls.contains("play"), "a restore superseded while queued pressed play")
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
@@ -271,10 +267,7 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
         adapter.restore()             // Auto-Pause switched off
     }
     adapter.restore()
-    let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline, !(fired.value && !adapter.isOwned && fake.state == .playing && fake.currentVolume == 60) {
-        Thread.sleep(forTimeInterval: 0.05)
-    }
+    adapter.waitUntilIdleForTesting()
     fake.volumeSetHook = nil
     #expect(fired.value)
     #expect(fake.state == .playing, "the switch-off restore was swallowed")
@@ -293,7 +286,7 @@ private func supersededRestore(mode: DuckMode) -> FakeSpotifyControl {
     adapter.reconcile()          // occupies the queue
     adapter.restore()            // requested while quiet
     adapter.duck(source: "tap")  // sound is back before it runs
-    Thread.sleep(forTimeInterval: 1.0)
+    adapter.waitUntilIdleForTesting()
     return fake
 }
 
