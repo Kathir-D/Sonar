@@ -59,26 +59,10 @@ private func cutShortRig(
     return Rig(fake: fake, adapter: adapter, log: log)
 }
 
-/// Polls `condition` for up to `timeout` seconds.
-@discardableResult
-private func waitUntil(_ timeout: TimeInterval = 3, _ condition: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        if condition() { return true }
-        Thread.sleep(forTimeInterval: 0.01)
-    }
-    return condition()
-}
-
-/// Waits for the queue to go quiet: the same answer twice, 0.15 s apart.
+/// Waits until the adapter queue is idle, including the work that the
+/// injected ticks queued from inside the fade.
 private func settle(_ rig: Rig) {
-    var last = ""
-    for _ in 0..<200 {
-        let now = "\(rig.adapter.isOwned)|\(rig.fake.state)|\(rig.fake.calls.count)"
-        if now == last { return }
-        last = now
-        Thread.sleep(forTimeInterval: 0.15)
-    }
+    rig.adapter.waitUntilIdleForTesting()
 }
 
 private func pauses(_ fake: FakeSpotifyControl) -> Int {
@@ -146,7 +130,6 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     // The other app went quiet mid-fade and stayed quiet. The restore owns the
     // outcome: Spotify never paused, so it fades back to the user's volume.
     let rig = cutShortRig(fadeIn: 0.2) { adapter, _ in adapter.restore() }
-    waitUntil { !rig.adapter.isOwned }
     settle(rig)
     #expect(!rig.adapter.isOwned)
     #expect(rig.fake.state == .playing)
@@ -187,7 +170,6 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
     // duck: it must probe and own Spotify afresh from the user's volume, not
     // take the "finish a cut-short fade" path.
     let rig = cutShortRig { adapter, _ in adapter.restore() }
-    waitUntil { !rig.adapter.isOwned }
     settle(rig)
     rig.fake.volumeSetHook = nil
     rig.adapter.duckSync(source: "tap")
@@ -204,7 +186,6 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
         adapter.duck(source: "tap")
         adapter.restore()
     }
-    waitUntil { !rig.adapter.isOwned && rig.fake.state == .playing && rig.fake.currentVolume == userVolume }
     settle(rig)
     #expect(!rig.adapter.isOwned)
     #expect(rig.fake.state == .playing)
@@ -226,7 +207,6 @@ private func pauses(_ fake: FakeSpotifyControl) -> Int {
         adapter.restore()
         adapter.duck(source: "tap")
     }
-    waitUntil { rig.log.reasons.contains(.pidChanged) }
     settle(rig)
     #expect(rig.log.reasons.first == .pidChanged, "\(rig.log.reasons)")
     #expect(pauses(rig.fake) == 0, "\(rig.fake.calls)")
@@ -357,6 +337,17 @@ private struct SeededRandom: RandomNumberGenerator {
     }
 }
 
+/// Sends one tick at a time and waits for the adapter after each, as the
+/// engine would over many ticks. False if `done` never holds.
+private func repeatTicks(_ rig: Rig, _ tick: () -> Void, until done: () -> Bool) -> Bool {
+    for _ in 0..<50 {
+        if done() { return true }
+        tick()
+        settle(rig)
+    }
+    return done()
+}
+
 @Test(arguments: 0..<8)
 func anyMixOfTicksInsideTheFadeOutStillEndsAtTheUsersVolume(seed: Int) {
     // Random quiet/loud/reconcile ticks at a random point of the fade-out.
@@ -378,22 +369,14 @@ func anyMixOfTicksInsideTheFadeOutStillEndsAtTheUsersVolume(seed: Int) {
     let context = "seed \(seed), threshold \(threshold), ops \(ops)"
 
     // Loud: the engine keeps ducking until Spotify is paused.
-    let loud = waitUntil {
-        rig.adapter.duck(source: "tap")
-        Thread.sleep(forTimeInterval: 0.05)
-        return rig.adapter.isOwned && rig.fake.state == .paused
+    let loud = repeatTicks(rig) { rig.adapter.duck(source: "tap") } until: {
+        rig.adapter.isOwned && rig.fake.state == .paused
     }
-    settle(rig)
     #expect(loud, "never settled paused: \(context)")
     #expect(rig.fake.currentVolume == 0, "\(context)")
 
     // Quiet: the engine keeps restoring until we let go.
-    let quiet = waitUntil {
-        rig.adapter.restore()
-        Thread.sleep(forTimeInterval: 0.05)
-        return !rig.adapter.isOwned
-    }
-    settle(rig)
+    let quiet = repeatTicks(rig) { rig.adapter.restore() } until: { !rig.adapter.isOwned }
     #expect(quiet, "never let go: \(context)")
     #expect(rig.fake.state == .playing, "\(context)")
     #expect(rig.fake.currentVolume == userVolume, "\(context)")

@@ -20,7 +20,7 @@ private func pids(at path: String) -> [pid_t] {
 
 private let daemonPath = "/usr/sbin/systemsoundserverd"
 
-@Test(.enabled(if: !pids(at: daemonPath).isEmpty, "systemsoundserverd is not running here"))
+@Test(.tags(.liveSystem), .enabled(if: !pids(at: daemonPath).isEmpty, "systemsoundserverd is not running here"))
 func theLiveSystemSoundDaemonIsRecognised() throws {
     let pid = try #require(pids(at: daemonPath).first)
     let path = try #require(AppleSystemSounds.executablePath(of: pid))
@@ -28,7 +28,7 @@ func theLiveSystemSoundDaemonIsRecognised() throws {
     #expect(AppleSystemSounds.isSystemSoundPlayer(executablePath: path))
 }
 
-@Test func theTestProcessIsNotASystemSound() throws {
+@Test(.tags(.liveSystem)) func theTestProcessIsNotASystemSound() throws {
     let path = try #require(AppleSystemSounds.executablePath(of: getpid()))
     #expect(!AppleSystemSounds.isSystemSoundPlayer(executablePath: path))
 }

@@ -491,7 +491,7 @@ private let selfPID: pid_t = 4242
 
 // MARK: - Live scan: shape only, never content
 
-@Test func responsiblePIDIsFailSafe() {
+@Test(.tags(.liveSystem)) func responsiblePIDIsFailSafe() {
     // Own pid must resolve to something positive.
     #expect(ResponsibleProcess.pid(for: getpid()) > 0)
     // A bogus pid must fall back to itself, never to another live process.
@@ -500,7 +500,7 @@ private let selfPID: pid_t = 4242
     #expect(ResponsibleProcess.pid(for: 0) == 0)
 }
 
-@Test func runningOutputProcessesDoesNotCrashAndReturnsRealProcesses() {
+@Test(.tags(.liveSystem)) func runningOutputProcessesDoesNotCrashAndReturnsRealProcesses() {
     // No assertion on *which* apps are present: that is machine state, and CI
     // has none. What is asserted is the contract the engine relies on: every
     // entry has a positive pid and a resolved name.
@@ -512,7 +512,7 @@ private let selfPID: pid_t = 4242
     }
 }
 
-@Test func runningOutputProcessesNeverIncludesSonarOrSpotify() {
+@Test(.tags(.liveSystem)) func runningOutputProcessesNeverIncludesSonarOrSpotify() {
     // The same no-content caveat, but this one is checkable: the detector
     // applies its own exclusions, so whatever is playing, Sonar and Spotify
     // must not come out of the *filtered* list.
@@ -534,6 +534,7 @@ private let selfPID: pid_t = 4242
     let detector = PollDetector()
     detector.selfPID = getpid()
     detector.minScanInterval = 0
+    detector.outputProcesses = { [] }
     let signal = detector.refresh()
     #expect(signal.rms == nil)
     // refresh() must not block on Core Audio: the scan is scheduled and the
@@ -547,18 +548,30 @@ private let selfPID: pid_t = 4242
     #expect(detector.latestSignal == detector.refresh())
 }
 
-@Test func pollRefreshDoesNotBlockOnASlowScan() {
+@Test func pollRefreshDoesNotBlockOnASlowScan() throws {
     // A scan can take seconds when a browser holds many audio helpers. The
     // tick must return promptly regardless, or fusion never evaluates and
     // auto-pause silently stops working.
     let detector = PollDetector()
     detector.selfPID = getpid()
     detector.minScanInterval = 0
+    let scanStarted = DispatchSemaphore(value: 0)
+    let releaseScan = DispatchSemaphore(value: 0)
+    let scanFinished = Locked(false)
+    detector.outputProcesses = {
+        scanStarted.signal()
+        _ = releaseScan.wait(timeout: .now() + 5)
+        scanFinished.value = true
+        return []
+    }
 
-    let start = Date()
+    // The scan is stuck until released. If refresh() waited for it, the scan
+    // would have finished (timed out) before these calls returned.
+    _ = detector.refresh()
+    try #require(scanStarted.wait(timeout: .now() + 5) == .success, "the scan never started")
     for _ in 0..<10 { _ = detector.refresh() }
-    let elapsed = Date().timeIntervalSince(start)
-    #expect(elapsed < 0.5, "10 refreshes took \(elapsed)s - the scan is blocking the tick")
+    #expect(!scanFinished.value, "refresh() waited for the scan - it blocks the tick")
+    releaseScan.signal()
 }
 
 @Test func pollDetectorIsNamedPollAndCarriesAFilter() {

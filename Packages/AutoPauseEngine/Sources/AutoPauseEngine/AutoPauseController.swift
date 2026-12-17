@@ -58,13 +58,24 @@ public final class AutoPauseController: @unchecked Sendable {
     public var tap: TapDetector?
     public var fusion = FusionState()
     public var adapter: SpotifyFadeAdapter
-    public var enabled = true {
-        didSet {
+    /// Set on main by the app, read by the tick on the engine queue, so it is
+    /// behind a lock.
+    public var enabled: Bool {
+        get {
+            enabledLock.lock()
+            defer { enabledLock.unlock() }
+            return _enabled
+        }
+        set {
+            enabledLock.lock()
+            let oldValue = _enabled
+            _enabled = newValue
+            enabledLock.unlock()
             // Streaks measured before Auto-Pause was switched off describe a
             // room nobody was listening to. Without this, a loud streak that
             // began before the switch-off was still "running" when it came
             // back on, and the first tick paused at once.
-            guard enabled != oldValue else { return }
+            guard newValue != oldValue else { return }
             queue.async { [weak self] in
                 self?.fusion.reset()
                 self?.candidateAnnounced = false
@@ -75,6 +86,8 @@ public final class AutoPauseController: @unchecked Sendable {
             }
         }
     }
+    private let enabledLock = NSLock()
+    private var _enabled = true
     public var tickInterval: TimeInterval = 0.1
     /// Where adapter work runs. Tests use `.onEngineQueue`; the app sets
     /// `.onAdapterQueue` so a fade cannot stall detection.
@@ -255,6 +268,14 @@ public final class AutoPauseController: @unchecked Sendable {
     /// Test hook: returns after all work queued on the engine queue has run.
     func drainEngineQueueForTesting() {
         queue.sync {}
+    }
+
+    /// Test hook: returns when the engine queue and the adapter queue are
+    /// both idle. Engine work goes first, because it can queue adapter work;
+    /// adapter work never queues engine work.
+    func waitUntilIdleForTesting() {
+        queue.sync {}
+        adapter.waitUntilIdleForTesting()
     }
 
     /// One engine tick. Public + synchronous for tests.

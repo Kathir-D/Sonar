@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// How Spotify is ducked when another app produces audio.
 public enum DuckMode: String, Sendable, CaseIterable {
@@ -60,6 +61,8 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     private let control: any SpotifyControl
     /// Internal, not private, so tests can drain it.
     let queue = DispatchQueue(label: "sonar.spotify-fade")
+    /// Blocks queued on `queue` and not yet finished. See `enqueue`.
+    private let pendingWork = OSAllocatedUnfairLock(initialState: 0)
 
     private let lock = NSLock()
     private var _ownedPID: pid_t?
@@ -240,7 +243,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         lock.unlock()
         // autoreleasepool: the AppleEvent round trip returns autoreleased
         // descriptors and this queue is a GCD worker thread.
-        queue.async { [weak self] in
+        enqueue { [weak self] in
             if let shouldProceed, !shouldProceed() { return }
             autoreleasepool { self?.duckSync(source: source) }
         }
@@ -264,7 +267,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         let generation = _generation
         lock.unlock()
         if alreadyQueued { return }
-        queue.async { [weak self] in
+        enqueue { [weak self] in
             autoreleasepool {
                 guard let self else { return }
                 self.restoreImpl(generation: generation)
@@ -278,7 +281,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
     /// manual volume change / pid change and relinquishes. Call from the
     /// engine tick; sync (cheap) — performs at most two AppleScript reads.
     public func reconcile() {
-        queue.async { [weak self] in
+        enqueue { [weak self] in
             autoreleasepool { self?.reconcileSync() }
         }
     }
@@ -290,7 +293,26 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
 
     /// Test hook: runs `work` on the adapter queue, behind anything queued.
     func enqueueForTesting(_ work: @escaping @Sendable () -> Void) {
-        queue.async(execute: work)
+        enqueue(work)
+    }
+
+    /// Test hook: returns when no adapter work is queued or running,
+    /// including work that queued work added (a hook that calls `restore()`
+    /// from inside a fade, for example). One `queue.sync {}` only waits for
+    /// what was queued before it.
+    func waitUntilIdleForTesting() {
+        repeat { queue.sync {} } while pendingWork.withLock { $0 } > 0
+    }
+
+    /// Every hop onto `queue` goes through here, so the test hook above can
+    /// tell when the queue is idle. A block that queues more work does so
+    /// before its own count is released, so the count never reads 0 early.
+    private func enqueue(_ work: @escaping @Sendable () -> Void) {
+        pendingWork.withLock { $0 += 1 }
+        queue.async { [pendingWork] in
+            defer { pendingWork.withLock { $0 -= 1 } }
+            work()
+        }
     }
 
     /// Synchronous variants for tests (run on the calling thread).
@@ -332,7 +354,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         // queue hop so a normal quit costs nothing at all.
         guard isOwned else { return }
         let done = DispatchSemaphore(value: 0)
-        queue.async { [weak self] in
+        enqueue { [weak self] in
             autoreleasepool {
                 guard let self else { return }
                 let owned = self.snapshot()

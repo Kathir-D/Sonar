@@ -15,12 +15,12 @@ private final class HookPoll: RefreshingDetector, @unchecked Sendable {
     let name = "hook-poll"
     var filter = SourceFilter()
     var latestSignal: AudioSignal? { AudioSignal(isActive: true, rms: nil) }
-    var onRefresh: (() -> Void)?
+    /// Runs once, inside the next refresh. Set it before the tick is queued.
+    let onRefresh = Locked<(() -> Void)?>(nil)
     func start() {}
     func stop() {}
     func refresh() -> AudioSignal {
-        let hook = onRefresh
-        onRefresh = nil
+        let hook = onRefresh.withLock { h in defer { h = nil }; return h }
         hook?()
         return AudioSignal(isActive: true, rms: nil)
     }
@@ -38,11 +38,10 @@ private func makeController(
     return controller
 }
 
-/// Wait for everything already queued: engine work first (it can queue adapter
-/// work), then the adapter queue.
+/// Wait for everything queued: engine work first (it can queue adapter work),
+/// then the adapter queue.
 private func settle(_ controller: AutoPauseController) {
-    controller.queue.sync {}
-    controller.adapter.queue.sync {}
+    controller.waitUntilIdleForTesting()
 }
 
 /// What `SonarEngineHost.apply` does on a switch-off. Keep in sync with it.
@@ -67,7 +66,7 @@ func offThenOnInsideATickDoesNotLeaveSpotifyPaused(dispatch: AdapterDispatch) {
     // The switch runs on the engine thread here, not on main as in the app.
     // That does not matter: what counts is that the restore is queued while
     // the tick is still running, so it lands behind the tick in FIFO order.
-    poll.onRefresh = {
+    poll.onRefresh.value = {
         switchOff(controller)
         controller.enabled = true
     }
@@ -119,7 +118,7 @@ func switchingOffWhileDuckedPlaysTheMusicAgain(dispatch: AdapterDispatch) {
     #expect(!fake.calls.contains("play"), "switch-off pressed play: \(fake.calls)")
 }
 
-@Test func aSwitchOffQueuedBehindABusyTickWaitsForIt() {
+@Test func aSwitchOffQueuedBehindABusyTickWaitsForIt() throws {
     // A tick is stuck mid-way (a slow detector scan) when the user switches
     // off and on from another thread. The restore must not overtake the tick:
     // it has to sit behind it on the engine queue, or the tick's duck lands
@@ -129,12 +128,12 @@ func switchingOffWhileDuckedPlaysTheMusicAgain(dispatch: AdapterDispatch) {
     let controller = makeController(fake, dispatch: .onAdapterQueue, poll: poll)
     let tickEntered = DispatchSemaphore(value: 0)
     let releaseTick = DispatchSemaphore(value: 0)
-    poll.onRefresh = {
+    poll.onRefresh.value = {
         tickEntered.signal()
-        releaseTick.wait()
+        _ = releaseTick.wait(timeout: .now() + 5)
     }
     controller.queue.async { controller.tick() }
-    tickEntered.wait()
+    try #require(tickEntered.wait(timeout: .now() + 5) == .success, "the tick never started")
 
     // Switch-off lands while the tick is blocked, and Auto-Pause is turned
     // back on before the tick resumes, so the tick still ducks.
@@ -168,7 +167,7 @@ private func spin(_ microseconds: Int) {
         let fake = FakeSpotifyControl()
         let poll = HookPoll()
         let controller = makeController(fake, dispatch: .onAdapterQueue, poll: poll)
-        poll.onRefresh = { spin(200) }
+        poll.onRefresh.value = { spin(200) }
         let backOn = round % 2 == 1
         // 0...299 µs, each delay once, spread over the rounds.
         let delay = (round * 7) % 300

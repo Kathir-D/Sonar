@@ -110,6 +110,10 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
     private var lastScanAt: Date?
     private var scanInFlight = false
 
+    /// The Core Audio scan. Internal so a test can replace it with one it
+    /// controls; set it before the first `refresh()`.
+    var outputProcesses: @Sendable () -> [AudioProcess] = { AudioDetector.runningOutputProcesses() }
+
     public init() {}
 
     public var latestSignal: AudioSignal? {
@@ -143,7 +147,7 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
 
     /// Currently audible external sources after exclusions + user filter.
     public func activeSources() -> [AudioProcess] {
-        let found = AudioDetector.runningOutputProcesses()
+        let found = outputProcesses()
         tracker.observe(playing: Set(found.map(\.pid)))
         return PollRules.filtered(found, selfPID: selfPID, filter: filter)
     }

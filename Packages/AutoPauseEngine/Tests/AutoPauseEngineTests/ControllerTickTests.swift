@@ -207,13 +207,13 @@ private func scriptedController(
     let controller = scriptedController(log, poll: poll)
     controller.enabled = false
 
-    controller.tick()
+    controller.tickOnEngineQueue()
     #expect(poll.refreshCount == 0, "a disabled engine must not run Core Audio scans")
     #expect(log.events.isEmpty)
 
     // Re-enabling takes effect on the next tick, with no restart.
     controller.enabled = true
-    controller.tick()
+    controller.tickOnEngineQueue()
     #expect(poll.refreshCount == 1)
 }
 
@@ -234,7 +234,7 @@ private func scriptedController(
     #expect(controller.adapter.isOwned)
     fake.resetCalls()
     controller.enabled = false
-    for _ in 0..<5 { controller.tick() }
+    for _ in 0..<5 { controller.tickOnEngineQueue() }
     #expect(fake.calls.isEmpty, "a disabled engine still talked to Spotify: \(fake.calls)")
 }
 

@@ -3,8 +3,8 @@ import Testing
 @testable import AutoPauseEngine
 
 // Regression tests for the auto-pause reliability fixes (Resolve editing
-// session that "did nothing"). Timestamps are injected; no sleeps except in the
-// adapter test, which has to cross the adapter's real serial queue.
+// session that "did nothing"). Timestamps are injected. Adapter tests wait for
+// the adapter's serial queue with `waitUntilIdleForTesting()`, not a sleep.
 
 private let epoch = Date(timeIntervalSince1970: 5_000)
 private func at(_ s: TimeInterval) -> Date { epoch.addingTimeInterval(s) }
@@ -79,18 +79,14 @@ private func speechLikeRun(gapTolerance: TimeInterval, trigger: TimeInterval) ->
 
     // Sound comes back part-way up the fade-in: the duck lands on the
     // adapter's own queue, exactly as the engine sends it.
-    var fired = false
+    let fired = Locked(false)
     fake.volumeSetHook = { volume in
-        guard !fired, volume >= 30 else { return }
-        fired = true
+        guard volume >= 30, fired.setOnce() else { return }
         adapter.duck(source: "tap")
     }
     adapter.restore()
-    let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline, !(fired && adapter.isOwned && fake.state == .paused && fake.currentVolume == 0) {
-        Thread.sleep(forTimeInterval: 0.02)
-    }
-    #expect(fired)
+    adapter.waitUntilIdleForTesting()
+    #expect(fired.value)
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
     fake.volumeSetHook = nil
@@ -112,10 +108,8 @@ private func speechLikeRun(gapTolerance: TimeInterval, trigger: TimeInterval) ->
     #expect(controller.fusion.loudStreakStart != nil)
     controller.enabled = false
     controller.enabled = true
-    // The reset is hopped onto the engine queue; give it a moment.
-    let deadline = Date().addingTimeInterval(2)
-    while Date() < deadline, controller.fusion.loudStreakStart != nil { Thread.sleep(forTimeInterval: 0.01) }
-    #expect(controller.fusion.loudStreakStart == nil)
+    // The reset is hopped onto the engine queue, so read it there.
+    #expect(controller.queue.sync { controller.fusion.loudStreakStart } == nil)
 }
 
 private final class StubPoll: RefreshingDetector, @unchecked Sendable {
@@ -135,17 +129,26 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     private let lock = NSLock()
     private var actual: SpotifyPlayerState = .playing
     private var pausedAt: Date?
-    var lag: TimeInterval = 0.5
-    var plays = 0
-    var vol = 60
+    private var _lag: TimeInterval = 0.5
+    private var _plays = 0
+    private var _vol = 60
+    var lag: TimeInterval {
+        get { lock.lock(); defer { lock.unlock() }; return _lag }
+        set { lock.lock(); _lag = newValue; lock.unlock() }
+    }
+    var plays: Int { lock.lock(); defer { lock.unlock() }; return _plays }
+    var vol: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _vol }
+        set { lock.lock(); _vol = newValue; lock.unlock() }
+    }
     func playerState() -> SpotifyPlayerState? {
         lock.lock(); defer { lock.unlock() }
-        if actual == .paused, let at = pausedAt, Date().timeIntervalSince(at) < lag { return .playing }
+        if actual == .paused, let at = pausedAt, Date().timeIntervalSince(at) < _lag { return .playing }
         return actual
     }
-    func volume() -> Int? { lock.lock(); defer { lock.unlock() }; return vol }
-    func setVolume(_ value: Int) { lock.lock(); vol = value; lock.unlock() }
-    func play() { lock.lock(); actual = .playing; pausedAt = nil; plays += 1; lock.unlock() }
+    func volume() -> Int? { lock.lock(); defer { lock.unlock() }; return _vol }
+    func setVolume(_ value: Int) { lock.lock(); _vol = value; lock.unlock() }
+    func play() { lock.lock(); actual = .playing; pausedAt = nil; _plays += 1; lock.unlock() }
     func pause() { lock.lock(); actual = .paused; pausedAt = Date(); lock.unlock() }
     func spotifyPID() -> pid_t? { 4321 }
 }
@@ -232,8 +235,7 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     adapter.reconcile()          // occupies the queue first
     adapter.restore()            // queued, generation captured now
     adapter.duck(source: "tap")  // lands before the restore runs
-    let deadline = Date().addingTimeInterval(2)
-    while Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+    adapter.waitUntilIdleForTesting()
     #expect(!fake.calls.contains("play"), "a restore superseded while queued pressed play")
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
@@ -258,20 +260,16 @@ private final class LaggySpotify: SpotifyControl, @unchecked Sendable {
     adapter.rereadDelay = 0
     adapter.fadeStepInterval = 0.05
     adapter.duckSync(source: "tap")
-    var fired = false
+    let fired = Locked(false)
     fake.volumeSetHook = { volume in
-        guard !fired, volume > 0 else { return }
-        fired = true
+        guard volume > 0, fired.setOnce() else { return }
         adapter.duck(source: "tap")   // new sound mid fade-in
         adapter.restore()             // Auto-Pause switched off
     }
     adapter.restore()
-    let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline, !(fired && !adapter.isOwned && fake.state == .playing && fake.currentVolume == 60) {
-        Thread.sleep(forTimeInterval: 0.05)
-    }
+    adapter.waitUntilIdleForTesting()
     fake.volumeSetHook = nil
-    #expect(fired)
+    #expect(fired.value)
     #expect(fake.state == .playing, "the switch-off restore was swallowed")
     #expect(fake.currentVolume == 60)
     #expect(!adapter.isOwned)
@@ -288,7 +286,7 @@ private func supersededRestore(mode: DuckMode) -> FakeSpotifyControl {
     adapter.reconcile()          // occupies the queue
     adapter.restore()            // requested while quiet
     adapter.duck(source: "tap")  // sound is back before it runs
-    Thread.sleep(forTimeInterval: 1.0)
+    adapter.waitUntilIdleForTesting()
     return fake
 }
 

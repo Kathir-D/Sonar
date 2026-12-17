@@ -14,7 +14,7 @@ import Testing
 /// the comment says which way to flip them.
 ///
 /// No AppleScript, no Spotify, no real sleep: `FakeSpotifyControl` (in
-/// `FadeAdapterTests.swift`) is a pure recorder, and every delay the adapter
+/// `TestSupport/FakeSpotifyControl.swift`) is a pure recorder, and every delay the adapter
 /// would have slept on is set to zero.
 
 /// Collects `AdapterEvent`s. The adapter hands these to a `@Sendable` closure
@@ -850,7 +850,7 @@ private func fadeAdapter(
     // paused, and the rival duck finds it owned and does nothing.
     #expect(!fake.calls.contains("play"), "a restore superseded before play must not press play")
     #expect(!log.events.contains(.restored), "a superseded restore must not report .restored")
-    Thread.sleep(forTimeInterval: 0.2) // let the queued rival duck run
+    adapter.waitUntilIdleForTesting() // let the queued rival duck run
     #expect(!log.events.contains(.ducked(source: "rival")), "the rival duck must find Spotify owned and do nothing")
     #expect(adapter.isOwned)
     #expect(fake.state == .paused)
