@@ -102,6 +102,12 @@ final class SonarPermissions: ObservableObject {
     /// capture is permitted.
     @Published private(set) var isMeasuringLoudness = false
 
+    /// The tap has proven the grant since launch. It outlives the tap, which is
+    /// released while Auto-Pause is off: TCC's cached answer can stay "not
+    /// determined" until a relaunch, and without this the switch would refuse
+    /// to turn on again.
+    @Published private(set) var captureGrantProven = false
+
     /// Permissions with a grant in flight. The state itself is left alone:
     /// blanking it to "unknown" would make a blocking permission look
     /// switchable for as long as the system dialog is up.
@@ -164,7 +170,11 @@ final class SonarPermissions: ObservableObject {
         switch permission {
         case .screenRecording:
             // Real audio through the tap proves the grant even while TCC's cached answer lags.
-            return isMeasuringLoudness ? .granted : screenRecording
+            // A refusal that TCC reports after that proof still wins.
+            if isMeasuringLoudness || (captureGrantProven && screenRecording == .needsGrant) {
+                return .granted
+            }
+            return screenRecording
         case .automation:
             // A command that reached Spotify outranks a probe that could not
             // answer. A definite refusal from the probe is itself evidence
@@ -177,8 +187,9 @@ final class SonarPermissions: ObservableObject {
     }
 
     /// Called by the engine whenever the tap starts or stops receiving
-    /// buffers.
-    func noteTapIsCapturing(_ capturing: Bool) {
+    /// buffers, or proves the grant.
+    func noteTapIsCapturing(_ capturing: Bool, grantProven: Bool) {
+        if grantProven != captureGrantProven { captureGrantProven = grantProven }
         guard capturing != isMeasuringLoudness else { return }
         isMeasuringLoudness = capturing
         SonarLog.write(

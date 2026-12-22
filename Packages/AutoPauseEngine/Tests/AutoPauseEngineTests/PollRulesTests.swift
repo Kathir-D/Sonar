@@ -527,7 +527,7 @@ private let selfPID: pid_t = 4242
     }
 }
 
-@Test func pollDetectorRefreshPublishesASignalWithNoRms() {
+@Test func pollDetectorRefreshPublishesASignalWithNoRms() throws {
     // Poll cannot measure loudness; that limitation is the reason the tap
     // exists. If a fake RMS ever appeared here the engine's tap preference
     // would be reading a number it could not trust.
@@ -535,8 +535,7 @@ private let selfPID: pid_t = 4242
     detector.selfPID = getpid()
     detector.minScanInterval = 0
     detector.outputProcesses = { [] }
-    let signal = detector.refresh()
-    #expect(signal.rms == nil)
+    #expect(detector.refresh() == nil, "no scan has finished yet, so there is no result to give")
     // refresh() must not block on Core Audio: the scan is scheduled and the
     // last reading is returned. Wait for the scan to land, then confirm the
     // published signal matches what is returned.
@@ -544,8 +543,8 @@ private let selfPID: pid_t = 4242
     while detector.latestSignal == nil, Date() < deadline {
         Thread.sleep(forTimeInterval: 0.05)
     }
-    #expect(detector.latestSignal != nil)
-    #expect(detector.latestSignal == detector.refresh())
+    let signal = try #require(detector.latestSignal)
+    #expect(signal.rms == nil)
 }
 
 @Test func pollRefreshDoesNotBlockOnASlowScan() throws {
@@ -572,6 +571,45 @@ private let selfPID: pid_t = 4242
     for _ in 0..<10 { _ = detector.refresh() }
     #expect(!scanFinished.value, "refresh() waited for the scan - it blocks the tick")
     releaseScan.signal()
+}
+
+@Test func suspendDropsTheLastResultAndTheOneStillBeingScanned() throws {
+    // The engine suspends poll while the tap decides. On a fallback, neither
+    // the old result nor a scan that began before the suspend may vote.
+    let detector = PollDetector()
+    detector.minScanInterval = 60
+    let scanStarted = DispatchSemaphore(value: 0)
+    let releaseScan = DispatchSemaphore(value: 0)
+    let playing = AudioProcess(
+        pid: 99_999, bundleID: "com.example.player", responsiblePID: 99_999,
+        responsibleBundleID: "com.example.player", name: "Player")
+    detector.outputProcesses = {
+        scanStarted.signal()
+        _ = releaseScan.wait(timeout: .now() + 5)
+        return [playing]
+    }
+
+    detector.refresh()
+    try #require(scanStarted.wait(timeout: .now() + 5) == .success)
+    detector.suspend()
+    releaseScan.signal()
+
+    // `minScanInterval` is 60 s, so a second scan proves that the suspend also
+    // cleared the spacing. Until it lands there is no result at all.
+    let deadline = Date().addingTimeInterval(5)
+    var secondScanStarted = false
+    while !secondScanStarted, Date() < deadline {
+        #expect(detector.refresh() == nil, "a scan from before the suspend was published")
+        secondScanStarted = scanStarted.wait(timeout: .now() + 0.01) == .success
+    }
+    try #require(secondScanStarted, "no new scan after the suspend")
+    #expect(detector.latestSignal == nil)
+    releaseScan.signal()
+    while detector.latestSignal == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+    #expect(detector.latestSignal?.isActive == true)
+
+    detector.suspend()
+    #expect(detector.latestSignal == nil)
 }
 
 @Test func pollDetectorIsNamedPollAndCarriesAFilter() {

@@ -191,6 +191,9 @@ public struct TapSmoother: Sendable {
     /// The last time a sample reached the threshold, or nil if none has.
     public var lastLoudAt: Date? { lastLoud }
 
+    /// The first loud sample of the current run, or nil when there is no run.
+    public var loudStart: Date? { loudSince }
+
     /// Feed one RMS sample. Returns whether the tap signal is active.
     public mutating func sample(rms: Float, at now: Date) -> Bool {
         if rms >= config.threshold {
@@ -363,8 +366,9 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     private var listenersInstalled = false
     private var sleepObservers: [NSObjectProtocol] = []
     private var running = false
-    /// `running` is confined to the detector queue; this is the lock-protected
-    /// copy other threads (the app host) are allowed to read.
+    /// `running` is confined to the detector queue. This lock-protected flag is
+    /// what other threads (the app host) read. `start()` and `stop()` set it at
+    /// once, so it can be ahead of `running`.
     private let runningLock = NSLock()
     private var _isRunning = false
     /// The device list as last seen by a notification, and the ids in it that
@@ -484,6 +488,11 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// Called on an arbitrary queue whenever status changes.
     public var onStatusChange: (@Sendable (TapStatus) -> Void)?
 
+    /// Called on the detector's own queue when the signal turns loud or quiet,
+    /// never per audio block. The engine uses it to decide at once instead of
+    /// at its next tick.
+    var onActivityChange: (@Sendable () -> Void)?
+
     /// Called on the detector's own queue for one-off build/teardown facts worth
     /// putting in the log (the stream format the HAL settled on, an aggregate
     /// that never came alive). Per-block RMS is deliberately NOT reported here;
@@ -567,6 +576,15 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         return age < Self.captureFreshness
     }
 
+    /// Test hook: put the detector in a state only real hardware reaches.
+    func setStateForTesting(capturing: Bool, rebuilding: Bool = false, loud: Bool = false) {
+        setCapturingForTesting(capturing)
+        lock.lock()
+        _isRebuilding = rebuilding
+        _latest = AudioSignal(isActive: loud, rms: loud ? 0.5 : 0)
+        lock.unlock()
+    }
+
     /// How long a buffer keeps proving the tap alive. Comfortably longer than
     /// the ~11 ms buffer period, short enough that a tap which goes silent is
     /// reported within a second instead of at the next app restart.
@@ -583,8 +601,8 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if _isRebuilding { return true }
-        // Torn down for sleep and not rebuilt yet. Bounded, so a wake
-        // notification that never arrives cannot hold the engine forever.
+        // Started, or torn down for sleep, and not built yet. Bounded, so a
+        // build that never comes cannot hold the engine forever.
         if let since = _sleepHoldSince, Date().timeIntervalSince(since) < Self.sleepHoldLimit {
             return true
         }
@@ -659,10 +677,17 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     }
 
     public func start() {
+        // Both are set before the queued work runs. Callers must see a quick
+        // stop/start in order, and the engine must hold until the tap is built
+        // instead of letting poll decide in the gap.
+        publishRunning(true)
+        setSleepHold(true)
         queue.async { [weak self] in
             guard let self else { return }
             self.running = true
-            self.publishRunning()
+            // Set again: a build that was still running when `start()` was
+            // called clears the hold when it ends.
+            self.setSleepHold(true)
             self.refreshCaptureAuthorization(force: true)
             self.setStatus(.starting)
             self.rebuildIfNeeded(reason: .start, force: true)
@@ -671,23 +696,30 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     }
 
     public func stop() {
+        publishRunning(false)
+        setSleepHold(false)
         timer?.cancel()
         timer = nil
         queue.async { [weak self] in
             guard let self else { return }
             self.running = false
-            self.publishRunning()
             self.rebuildScheduled = false
             self.retryScheduled = false
             self.lastTargets = nil
             self.tearDownTap()
+            // The next start can be hours away. Sound heard before this stop
+            // must not count as sound heard after it.
+            self.smoother = TapSmoother(config: self.config)
+            self.publish(active: false, rms: 0)
+            // On the queue, so a build that was still running cannot report
+            // "active" after this.
+            self.setStatus(.idle)
         }
-        setStatus(.idle)
     }
 
-    private func publishRunning() {
+    private func publishRunning(_ value: Bool) {
         runningLock.lock()
-        _isRunning = running
+        _isRunning = value
         runningLock.unlock()
     }
 
@@ -1244,6 +1276,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             onDiagnostic?("aggregate never reported alive; attempting to start anyway")
         }
 
+        allowIdleSleep()
         st = startWithRetry(agg, proc)
         guard st == noErr else {
             tearDownTap()
@@ -1334,6 +1367,28 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         guard AudioObjectGetPropertyData(aggregate, &addr, 0, nil, &size, &alive)
             == noErr else { return false }
         return alive != 0
+    }
+
+    /// Tell the HAL that this process's audio IO must not keep the Mac awake.
+    ///
+    /// Without this, coreaudiod holds a `PreventUserIdleSystemSleep` assertion
+    /// for Sonar while the tap runs, which is always, even in a silent room.
+    /// The app that plays the sound still holds its own assertion. The setting
+    /// belongs to the process; it is set on each build because coreaudiod can
+    /// restart. A failure only costs idle sleep, so the build continues.
+    private func allowIdleSleep() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertySleepingIsAllowed,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var allowed: UInt32 = 1
+        let st = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+            UInt32(MemoryLayout<UInt32>.size), &allowed)
+        if st != noErr {
+            onDiagnostic?("could not allow idle sleep (\(st)): the tap will keep this Mac awake")
+        }
     }
 
     /// The aggregate can refuse the first start while it finishes coming up,
@@ -1492,7 +1547,11 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             return
         }
         if first { markCapturing(peak: rms) }
-        queue.async { [weak self] in self?.ingest(rms: rms) }
+        queue.async { [weak self] in
+            // A buffer queued before `stop()` can land after it.
+            guard let self, self.running else { return }
+            self.ingest(rms: rms)
+        }
     }
 
     private func markCapturing(peak: Float) {
@@ -1505,7 +1564,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.unlock()
     }
 
-    private func ingest(rms: Float) {
+    private func ingest(rms: Float, at now: Date = Date()) {
         if rms > 0 {
             lock.lock()
             let first = !_heardRealAudio
@@ -1516,14 +1575,30 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
                 onDiagnostic?("system audio recording permission: real audio is arriving, so it is granted")
             }
         }
-        let active = smoother.sample(rms: rms, at: Date())
+        let active = smoother.sample(rms: rms, at: now)
         publish(active: active, rms: rms)
+    }
+
+    /// Test hook: one audio block, as if the IOProc had delivered it.
+    func feedForTesting(rms: Float, at now: Date) {
+        setCapturingForTesting(true)
+        queue.sync { ingest(rms: rms, at: now) }
+    }
+
+    private func setCapturingForTesting(_ capturing: Bool) {
+        callbackLock.lock()
+        ioProcCallbacks = capturing ? 1 : 0
+        lastBufferNanos = capturing ? DispatchTime.now().uptimeNanoseconds : 0
+        callbackLock.unlock()
     }
 
     private func publish(active: Bool, rms: Float) {
         let now = Date()
         lock.lock()
-        _latest = AudioSignal(isActive: active, rms: rms, at: now, lastLoudAt: smoother.lastLoudAt)
+        let changed = active != _latest.isActive
+        _latest = AudioSignal(
+            isActive: active, rms: rms, at: now,
+            lastLoudAt: smoother.lastLoudAt, loudSince: smoother.loudStart)
         _lastPeak = max(_lastPeak, rms)
         if rms >= _levelHold || now.timeIntervalSince(_levelHoldAt) > Self.levelHoldWindow {
             _levelHold = rms
@@ -1535,6 +1610,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         // which floods the bounded log and wakes the UI 90 times a second.
         if case .active = _status { _status = .active(rms: rms) }
         lock.unlock()
+        if changed { onActivityChange?() }
     }
 
     private func setStatus(_ status: TapStatus) {
@@ -1788,6 +1864,8 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
+                    // Off: no tap to release, and no wake rebuild to wait for.
+                    guard self.running else { return }
                     // Hold decisions until the wake rebuild: with the tap gone,
                     // poll would decide, and poll reads an app that merely holds
                     // the output open (a video editor, a paused tab) as loud.
@@ -1805,6 +1883,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
+                    guard self.running else { return }
                     // Re-armed here: the hold set at willSleep is timed on the
                     // wall clock, which kept running through the sleep, so it
                     // had always expired by the time the Mac woke.

@@ -319,7 +319,7 @@ struct AutoPausePreferencesView: View {
     private func stateToShow(for permission: SonarPermission) -> SonarPermissionState {
         let state = permissions.state(for: permission)
         if permission == .screenRecording, state == .granted, model.enabled,
-            !host.tapIsOperational
+            tapSettled, !host.tapIsOperational
         {
             return .tapSilent
         }
@@ -446,7 +446,11 @@ struct AutoPausePreferencesView: View {
     private func grant(_ permission: SonarPermission) {
         permissions.request(permission)
         if permission == .screenRecording {
-            restartDetector()
+            if model.enabled {
+                restartDetector()
+            } else {
+                host.runTapForPermission()
+            }
         }
     }
 
@@ -1090,7 +1094,7 @@ struct AutoPausePreferencesView: View {
     private var diagnosticsSection: some View {
         Section {
             LabeledContent("Detector", value: drivingDetectorText)
-            LabeledContent("Poll detector", value: host.pollActive ? "loud" : "quiet")
+            LabeledContent("Poll detector", value: host.pollActive.map { $0 ? "loud" : "quiet" } ?? "not in use")
             LabeledContent("Tap RMS", value: String(format: "%.3f", host.tapRMS))
             if let t = host.loudCountdown {
                 LabeledContent("Duck in", value: String(format: "%.1f s", t))

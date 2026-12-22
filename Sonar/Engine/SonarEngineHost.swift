@@ -31,7 +31,9 @@ final class SonarEngineHost: ObservableObject {
     /// readout next to the sensitivity slider.
     @Published private(set) var otherAppsLevel: Float = 0
     @Published private(set) var lastEventText = "—"
-    @Published private(set) var pollActive = false
+    /// Nil while poll has no current result, which is normal while the tap
+    /// decides: the engine does not scan then.
+    @Published private(set) var pollActive: Bool?
     @Published private(set) var loudCountdown: TimeInterval?
     @Published private(set) var quietCountdown: TimeInterval?
     /// Which detector the engine is actually using. `.poll` means Sonar cannot
@@ -54,6 +56,9 @@ final class SonarEngineHost: ObservableObject {
     }
 
     private var lastRulesFingerprint = ""
+    /// Ends `runTapForPermission()`. Nil when no such run is active.
+    private var permissionTapTimeout: DispatchWorkItem?
+    private static let permissionTapLimit: TimeInterval = 120
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -158,13 +163,41 @@ final class SonarEngineHost: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.updateUIState() }
     }
 
+    /// Run the tap for a short time while Auto-Pause is off, for "Grant…".
+    ///
+    /// Creating a tap is what raises the system prompt, and real audio through
+    /// it is the only proof of the grant until Sonar is relaunched. Auto-Pause
+    /// cannot be switched on without that proof, and its own tap runs only
+    /// while it is on. The run ends on proof, at the limit, or when Auto-Pause
+    /// is switched on and takes the tap over.
+    func runTapForPermission() {
+        guard !controller.enabled, let tap = controller.tap else { return }
+        permissionTapTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in self?.endPermissionTap() }
+        permissionTapTimeout = timeout
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.permissionTapLimit, execute: timeout)
+        tap.stop()
+        tap.start()
+        SonarLog.write("tap started to ask for the system audio permission")
+    }
+
+    private func endPermissionTap() {
+        guard let timeout = permissionTapTimeout else { return }
+        timeout.cancel()
+        permissionTapTimeout = nil
+        guard !controller.enabled else { return }
+        controller.tap?.stop()
+        SonarLog.write("tap released (Auto-Pause is off)")
+    }
+
     /// Publish a diagnostics snapshot (called by the pane timer + apply).
     func refreshDiagnostics() {
         let poll = controller.poll.latestSignal
         let tap = controller.tap?.latestSignal
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.pollActive = poll?.isActive == true
+            self.pollActive = poll?.isActive
             self.tapRMS = tap?.rms ?? self.controller.tap?.lastRMS ?? 0
             self.otherAppsLevel = self.tapIsOperational ? (self.controller.tap?.recentLevel ?? 0) : 0
             let now = Date()
@@ -220,14 +253,16 @@ final class SonarEngineHost: ObservableObject {
         drivingDetector = controller.drivingDetector
         // Buffers arriving is the only proof that capture is permitted, so it
         // is what the permissions pane goes by - see SonarPermissions.
-        SonarPermissions.shared.noteTapIsCapturing(tapIsOperational)
+        let grantProven = controller.tap?.captureAuthorization == .granted
+        SonarPermissions.shared.noteTapIsCapturing(tapIsOperational, grantProven: grantProven)
+        if grantProven || controller.enabled { endPermissionTap() }
         if controller.adapter.isOwned {
             uiState = .ducked
             return
         }
         guard let tap = controller.tap else {
             tapStatusText = "Tap off (poll-only)"
-            uiState = pollActive ? .listening : .idle
+            uiState = pollActive == true ? .listening : .idle
             return
         }
         switch tap.status {
@@ -250,7 +285,7 @@ final class SonarEngineHost: ObservableObject {
             uiState = .tapUnavailable
         case .idle:
             tapStatusText = "Tap idle"
-            uiState = pollActive ? .listening : .idle
+            uiState = pollActive == true ? .listening : .idle
         }
     }
 }

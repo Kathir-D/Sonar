@@ -17,10 +17,9 @@ import Testing
 /// delivered buffers (`isCapturing`). Everything else - existing, running,
 /// `.active`, reporting a loud RMS - is not enough.
 ///
-/// No Core Audio, no permission, no device: `isCapturing` is only ever true
-/// after a real IOProc callback, so a `TapDetector` that was constructed but
-/// never started is permanently `false`, which is the worst case by
-/// construction.
+/// No Core Audio, no permission, no device: a `TapDetector` that was constructed
+/// but never started has `isCapturing == false`, which is the worst case by
+/// construction. `setStateForTesting` stands in for a tap that is live.
 
 private func pollOnlyController(
     _ log: EngineEventLog,
@@ -147,7 +146,7 @@ private func unstartedTapController(
     tap.onStatusChange?(.active(rms: 0.5))
     for _ in 0..<5 { controller.tick() }
     #expect(controller.drivingDetector == .poll)
-    #expect(poll.refreshCount == 6, "poll must keep refreshing either way")
+    #expect(poll.refreshCount == 6, "poll must keep refreshing while it decides")
 }
 
 // MARK: - An unavailable tap degrades to poll, loudly
@@ -199,17 +198,77 @@ private func unstartedTapController(
     #expect(!controller.adapter.isOwned)
 }
 
-// MARK: - Polling is unconditional
+// MARK: - Poll scans only while the tap cannot decide
 
-@Test func pollIsRefreshedEvenWhenItIsNotTheDecidingDetector() {
-    // The diagnostics pane lists the currently-playing sources, so poll runs
-    // every tick regardless of who decides. If this ever regressed, the
-    // "watching:" list would freeze the moment the tap came online.
+@Test func aLiveTapStopsTheScansAndDecidesAlone() {
+    // Each scan costs coreaudiod about ten times what the tap does, and its
+    // result gets no vote while the tap is live.
+    let poll = RecordingPoll()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    let log = EngineEventLog()
+    let (controller, tap) = unstartedTapController(log, poll: poll)
+
+    tap.setStateForTesting(capturing: true, loud: true)
+    for _ in 0..<4 { controller.tick() }
+    #expect(controller.drivingDetector == .tap)
+    #expect(poll.refreshCount == 0, "poll scanned while the tap was live")
+    #expect(poll.latestSignal == nil, "an old poll result still looks current")
+    #expect(log.candidates == ["tap"], "got \(log.candidates)")
+
+    tap.setStateForTesting(capturing: true, loud: false)
+    controller.tick()
+    #expect(log.events.contains(.restored))
+}
+
+@Test func aFallbackWaitsForAFreshScanBeforeItPauses() {
+    let poll = RecordingPoll()
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    let log = EngineEventLog()
+    let (controller, tap) = unstartedTapController(log, poll: poll)
+    tap.setStateForTesting(capturing: true, loud: false)
+    controller.tick()
+
+    // The tap dies. The scan is scheduled at once but has not finished.
+    tap.setStateForTesting(capturing: false)
+    controller.tick()
+    #expect(poll.refreshCount == 1, "the fallback did not ask for a scan")
+    #expect(controller.drivingDetector == .poll)
+    #expect(log.candidates.isEmpty, "a scan from before the tap was live paused the music")
+
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    controller.tick()
+    #expect(log.candidates == ["poll"], "got \(log.candidates)")
+    #expect(controller.adapter.isOwned)
+}
+
+@Test func aFallbackWaitsForAFreshScanBeforeItResumes() {
     let poll = RecordingPoll()
     let log = EngineEventLog()
-    let (controller, _) = unstartedTapController(log, poll: poll)
-    for _ in 0..<4 { controller.tick() }
-    #expect(poll.refreshCount == 4)
+    let (controller, tap) = unstartedTapController(log, poll: poll)
+    tap.setStateForTesting(capturing: true, loud: true)
+    controller.tick()
+    #expect(controller.adapter.isOwned)
+
+    tap.setStateForTesting(capturing: false)
+    controller.tick()
+    #expect(controller.adapter.isOwned, "resumed with no scan result")
+
+    poll.signal = AudioSignal(isActive: false, rms: nil)
+    controller.tick()
+    #expect(log.events.contains(.restored))
+}
+
+@Test func aRebuildStillHoldsEvenWithAFreshScan() {
+    let poll = RecordingPoll()
+    let log = EngineEventLog()
+    let (controller, tap) = unstartedTapController(log, poll: poll)
+    tap.setStateForTesting(capturing: true, loud: false)
+    controller.tick()
+
+    tap.setStateForTesting(capturing: false, rebuilding: true)
+    poll.signal = AudioSignal(isActive: true, rms: nil)
+    for _ in 0..<3 { controller.tick() }
+    #expect(log.candidates.isEmpty, "poll decided during a rebuild")
 }
 
 @Test func drivingDetectorIsStableAcrossRepeatedTicks() {
@@ -237,86 +296,3 @@ private func unstartedTapController(
     #expect(controller.fusion.loudStreakStart == nil)
     #expect(controller.fusion.quietStreakStart == nil)
 }
-
-// MARK: - The .tap path, pending a test seam
-
-// The positive case - "a tap that IS delivering buffers reports .tap and
-// decides alone" - cannot be reached without hardware: `TapDetector` is a
-// `final class`, `isCapturing` is a read-only computed property over private
-// state, and only a real IOProc callback sets it. There is no seam to inject a
-// capturing tap, and `AutoPauseController.tap` is typed as the concrete
-// `TapDetector?` rather than a protocol.
-//
-// The minimal patch that unlocks it is in the report: extract
-// `protocol TapSignalSource: HybridDetector { var isCapturing: Bool { get } }`,
-// have `TapDetector` conform, and type `AutoPauseController.tap` as
-// `any TapSignalSource?`. Then this body compiles unchanged:
-//
-//     final class CapturingTap: TapSignalSource { ... }
-//
-// It is left behind `#if TAP_FAKES` so it does not break the build, and so
-// enabling it is a one-line change plus the patch.
-#if TAP_FAKES
-    final class CapturingTap: HybridDetector, @unchecked Sendable {
-        let name = "tap"
-        var isCapturing = true
-        var signal = AudioSignal(isActive: true, rms: 0.5)
-        var latestSignal: AudioSignal? { signal }
-        func start() {}
-        func stop() {}
-    }
-
-    @Test func aCapturingTapIsReportedAsTheDrivingDetectorAndDecidesAlone() {
-        let poll = RecordingPoll()
-        poll.signal = AudioSignal(isActive: true, rms: nil)
-        let log = EngineEventLog()
-        let tap = CapturingTap()
-        let adapter = SpotifyFadeAdapter(control: FakeSpotifyControl(), mode: .instant)
-        adapter.rereadDelay = 0
-        let controller = AutoPauseController(poll: poll, tap: tap, adapter: adapter)
-        controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
-        controller.onEvent = { log.record($0) }
-
-        controller.tick()
-        #expect(controller.drivingDetector == .tap)
-        #expect(log.events.contains(.tapVerified))
-        // The source is the tap, which means fusion was fed the tap alone: a
-        // poll+tap label here would mean poll was still voting.
-        #expect(log.candidates == ["tap"], "got \(log.candidates)")
-
-        // And the tap is trusted even while poll says nothing at all, which is
-        // the measured real-world case: a browser playing audio reports "not
-        // running output" while the tap clearly hears it.
-        poll.signal = AudioSignal(isActive: false, rms: nil)
-        tap.signal = AudioSignal(isActive: true, rms: 0.5)
-        controller.tick()
-        #expect(log.candidates == ["tap"], "poll overruled a live tap: \(log.candidates)")
-
-        // Silence from the tap resumes, even while poll still claims activity.
-        tap.signal = AudioSignal(isActive: false, rms: 0)
-        controller.tick()
-        #expect(log.events.contains(.restored))
-    }
-
-    @Test func aCapturingTapThatGoesQuietCannotBeOverruledByPoll() {
-        // The inverse error: poll can only say "is holding the output", so
-        // letting it outvote the tap is what made a paused browser tab hold
-        // Spotify paused for minutes.
-        let poll = RecordingPoll()
-        poll.signal = AudioSignal(isActive: true, rms: nil)
-        let log = EngineEventLog()
-        let tap = CapturingTap()
-        let adapter = SpotifyFadeAdapter(control: FakeSpotifyControl(), mode: .instant)
-        adapter.rereadDelay = 0
-        let controller = AutoPauseController(poll: poll, tap: tap, adapter: adapter)
-        controller.fusion = FusionState(activeDuration: 0, quietDuration: 0)
-        controller.onEvent = { log.record($0) }
-
-        controller.tick()
-        #expect(log.events.contains(.ducked(source: "tap")))
-
-        tap.signal = AudioSignal(isActive: false, rms: 0)
-        controller.tick()
-        #expect(log.events.contains(.restored), "poll kept the resume blocked")
-    }
-#endif

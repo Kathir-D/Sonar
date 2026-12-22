@@ -29,6 +29,17 @@ public struct FusionState: Sendable {
     /// last-loud time fresh enough to start the quiet clock from; after a
     /// poll-only stretch it can be minutes old and would skip the resume delay.
     private var loudWasTap = false
+    /// When the last evaluation ran. A sound onset is credited only if it is
+    /// newer: an older one belongs to time this state was not watching, such as
+    /// a sound that was already playing when Auto-Pause was switched on.
+    private var lastEvaluatedAt: Date?
+
+    /// Sound the tap must have measured, first loud sample to last, before the
+    /// streak can count as loud. The tap reports a single loud block (a click)
+    /// as active for its whole gap bridge, which is longer than a short trigger
+    /// delay. Capped at `activeDuration`, so a delay of 0 still means "first
+    /// sample".
+    static let minimumHeard: TimeInterval = 0.05
 
     /// Start of the current loud streak, if any (diagnostics countdowns).
     public var loudStreakStart: Date? { loudSince }
@@ -44,11 +55,23 @@ public struct FusionState: Sendable {
     public mutating func evaluate(poll: AudioSignal?, tap: AudioSignal?, now: Date = Date()) -> FusionDecision {
         let pollLoud = poll?.isActive == true
         let tapLoud = tap?.isActive == true
+        defer { lastEvaluatedAt = now }
         if pollLoud || tapLoud {
             quietSince = nil
             loudWasTap = tapLoud
-            if loudSince == nil { loudSince = now }
+            if loudSince == nil {
+                if tapLoud, let onset = tap?.loudSince, let last = lastEvaluatedAt,
+                    onset > last, onset <= now {
+                    loudSince = onset
+                } else {
+                    loudSince = now
+                }
+            }
             guard now.timeIntervalSince(loudSince!) >= activeDuration else { return .hold }
+            if !pollLoud, let onset = tap?.loudSince, let heard = tap?.lastLoudAt,
+                heard.timeIntervalSince(onset) < min(activeDuration, Self.minimumHeard) {
+                return .hold
+            }
             switch (pollLoud, tapLoud) {
             case (true, true): return .candidate(source: "poll+tap")
             case (true, false): return .candidate(source: "poll")
@@ -73,10 +96,19 @@ public struct FusionState: Sendable {
         }
     }
 
+    /// When the running streak reaches its delay, or nil if that has passed.
+    public func nextDeadline(after now: Date = Date()) -> Date? {
+        let deadline = loudSince?.addingTimeInterval(activeDuration)
+            ?? quietSince?.addingTimeInterval(quietDuration)
+        guard let deadline, deadline > now else { return nil }
+        return deadline
+    }
+
     /// Reset both streaks (mode change, enable/disable, sleep/wake).
     public mutating func reset() {
         loudSince = nil
         quietSince = nil
         loudWasTap = false
+        lastEvaluatedAt = nil
     }
 }
