@@ -11,8 +11,8 @@ public enum AutoPausePreset: String, Sendable, CaseIterable, Identifiable {
     /// do not want music to stop abruptly.
     case fade
     /// Immediate: pauses on the first detection and resumes as soon as the
-    /// other app goes quiet. Timings are near the engine tick so the
-    /// configured value is also the felt latency.
+    /// other app goes quiet. The engine counts them from the sound
+    /// itself, so the configured value is close to the felt latency.
     case instant
 
     public var id: String { rawValue }

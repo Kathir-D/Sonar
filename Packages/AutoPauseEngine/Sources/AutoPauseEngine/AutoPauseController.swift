@@ -48,6 +48,8 @@ public enum EngineEvent: Sendable, Equatable {
 ///
 /// - Ticks every `tickInterval` (0.1 s): poll refresh, tap latest, fusion
 ///   evaluate, duck/restore/reconcile.
+/// - Also ticks when the tap turns loud or quiet, and once when the streak
+///   that starts there reaches its delay, so neither waits for the timer.
 /// - Owns nothing Spotify-side itself; all playback goes through
 ///   `SpotifyFadeAdapter` (ownership, generations, serial queue).
 /// - If the tap reports `.unavailable`/`.denied`, the engine keeps running
@@ -113,6 +115,12 @@ public final class AutoPauseController: @unchecked Sendable {
     /// Internal, not private, so tests can run a tick on it and drain it.
     let queue = DispatchQueue(label: "sonar.autopause-engine")
     private var timer: DispatchSourceTimer?
+    /// One-shot tick at the end of the running streak. Engine-queue confined,
+    /// as are the two properties below.
+    private var deadlineTimer: DispatchSourceTimer?
+    private var deadline: Date?
+    /// False until `start()` and after `stop()`: the tap must not tick then.
+    private var promptTicksEnabled = false
     private var tapIsUsable = true
     private var lastReconcileAt: Date?
     /// Set once the tap's IOProc has delivered a buffer since it was built.
@@ -187,6 +195,43 @@ public final class AutoPauseController: @unchecked Sendable {
         self.adapter = adapter
         adapter.onEvent = { [weak self] event in self?.forward(event) }
         tap?.onStatusChange = { [weak self] status in self?.tapStatusChanged(status) }
+        tap?.onActivityChange = { [weak self] in
+            self?.queue.async {
+                guard let self, self.promptTicksEnabled else { return }
+                self.tick()
+            }
+        }
+    }
+
+    /// Internal, not private, so tests can turn it on without `start()`.
+    func setPromptTicks(_ on: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.promptTicksEnabled = on
+            if !on {
+                self.deadlineTimer?.cancel()
+                self.deadlineTimer = nil
+                self.deadline = nil
+            }
+        }
+    }
+
+    /// Tick once when the running streak reaches its delay. Called on every
+    /// tick; does nothing while that moment is unchanged.
+    private func scheduleDeadlineTick() {
+        guard promptTicksEnabled, let next = fusion.nextDeadline(), next != deadline else { return }
+        deadline = next
+        deadlineTimer?.cancel()
+        // Strict: the default leeway is 10% of the delay.
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.schedule(
+            deadline: .now() + max(0.001, next.timeIntervalSinceNow), leeway: .milliseconds(1))
+        t.setEventHandler { [weak self] in
+            self?.deadline = nil
+            self?.tick()
+        }
+        t.resume()
+        deadlineTimer = t
     }
 
     public func start() {
@@ -200,6 +245,7 @@ public final class AutoPauseController: @unchecked Sendable {
             )
         }
         poll.start()
+        setPromptTicks(true)
         tap?.start()
         timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -235,6 +281,7 @@ public final class AutoPauseController: @unchecked Sendable {
         }
         timer?.cancel()
         timer = nil
+        setPromptTicks(false)
         poll.stop()
         tap?.stop()
         fusion.reset()
@@ -350,6 +397,7 @@ public final class AutoPauseController: @unchecked Sendable {
                 decision = .hold
             } else if tapIsLive {
                 decision = fusion.evaluate(poll: nil, tap: tap?.latestSignal)
+                scheduleDeadlineTick()
             } else {
                 decision = fusion.evaluate(poll: pollSignal, tap: nil)
             }

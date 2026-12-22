@@ -38,8 +38,9 @@ numbers are pinned to an older tree),
 
 ## What the feature does
 
-Sonar ticks a decision loop ten times a second
-(`Packages/AutoPauseEngine/Sources/AutoPauseEngine/AutoPauseController.swift:62`). Each
+Sonar ticks a decision loop ten times a second (`tickInterval` in
+`Packages/AutoPauseEngine/Sources/AutoPauseEngine/AutoPauseController.swift`), and also at
+once when the tap turns loud or quiet and when the running delay ends. Each
 tick refreshes two detectors of "is some other app making sound", combines them through a
 streak state machine, and if the answer is sustained, hands Spotify to an adapter that
 fades the volume, pauses, and remembers that it did.
@@ -51,8 +52,8 @@ flowchart TD
     B --> C["Private aggregate device<br/>tap list supplied at creation"]
     C --> D["IOProc on its own queue<br/>sonar.tap-detector.io"]
     D --> E["RMS per audio block<br/>TapMeter.rms, format read back from the HAL"]
-    E --> F["TapSmoother: 'is it loud right now'<br/>hysteresis 0.15 s, dwell 0 s"]
-    F -->|"only while buffers arrived in the last 1 s"| G["Fusion streaks<br/>loud: OR, quiet: AND<br/>10 Hz tick"]
+    E --> F["TapSmoother: 'is it loud right now'<br/>gap bridge 0.35 s, dwell 0 s"]
+    F -->|"only while buffers arrived in the last 1 s"| G["Fusion streaks<br/>loud: OR, quiet: AND<br/>10 Hz tick + tap wake-ups"]
     P -.->|"fallback only; never a second opinion"| G
     G -->|"loud for >= activeDuration"| H["Decision: .candidate"]
     G -->|"quiet for >= quietDuration"| I["Decision: .quiet"]
@@ -458,6 +459,20 @@ to resume (commit `4026573`). Those are larger, and deliberately: the harness ti
 together with its sampling quantum rather than implying precision it does not have
 (`scripts/autopause-smoke.sh:1206-1217`). Its budgets are 2000 ms and 3000 ms
 (`scripts/autopause-smoke.sh:72-73`).
+
+### Decisions follow the sound, not the timer
+
+The timer alone made the 0.1 s Instant trigger cost 0.1-0.2 s, because the loud streak
+started at the first tick that saw the sound. Now:
+
+- `AudioSignal.loudSince` carries the first loud block of the run, and `FusionState` counts
+  the trigger delay from it. An onset from before the last evaluation is not credited, so a
+  sound that was already playing when Auto-Pause is switched on still gets the full delay.
+- `TapDetector.onActivityChange` fires when the signal turns loud or quiet, never per block,
+  and the controller ticks then. It also sets one timer for the moment the delay ends.
+- The 0.1 s timer stays as the heartbeat: poll fallback, reconcile, and silence with no buffers.
+- The tap must hear at least 0.05 s of sound (`FusionState.minimumHeard`) before a pause. The
+  0.35 s gap bridge holds a single-block click active for longer than Instant's 0.1 s delay.
 
 ### The costs that were actually found
 

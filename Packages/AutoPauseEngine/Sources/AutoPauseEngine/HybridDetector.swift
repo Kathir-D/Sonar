@@ -16,12 +16,23 @@ public struct AudioSignal: Sendable, Equatable {
     /// measured from this moment, not from when the hold ran out, so the
     /// configured resume delay is the delay the user actually gets.
     public var lastLoudAt: Date?
+    /// When the current run of sound started, if the detector knows it. Short
+    /// gaps are bridged, so this is the first loud sample of the run. Fusion
+    /// counts the trigger delay from here, not from the tick that noticed it.
+    public var loudSince: Date?
 
-    public init(isActive: Bool, rms: Float? = nil, at: Date = Date(), lastLoudAt: Date? = nil) {
+    public init(
+        isActive: Bool,
+        rms: Float? = nil,
+        at: Date = Date(),
+        lastLoudAt: Date? = nil,
+        loudSince: Date? = nil
+    ) {
         self.isActive = isActive
         self.rms = rms
         self.at = at
         self.lastLoudAt = lastLoudAt
+        self.loudSince = loudSince
     }
 }
 

@@ -191,6 +191,9 @@ public struct TapSmoother: Sendable {
     /// The last time a sample reached the threshold, or nil if none has.
     public var lastLoudAt: Date? { lastLoud }
 
+    /// The first loud sample of the current run, or nil when there is no run.
+    public var loudStart: Date? { loudSince }
+
     /// Feed one RMS sample. Returns whether the tap signal is active.
     public mutating func sample(rms: Float, at now: Date) -> Bool {
         if rms >= config.threshold {
@@ -483,6 +486,11 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
 
     /// Called on an arbitrary queue whenever status changes.
     public var onStatusChange: (@Sendable (TapStatus) -> Void)?
+
+    /// Called on the detector's own queue when the signal turns loud or quiet,
+    /// never per audio block. The engine uses it to decide at once instead of
+    /// at its next tick.
+    var onActivityChange: (@Sendable () -> Void)?
 
     /// Called on the detector's own queue for one-off build/teardown facts worth
     /// putting in the log (the stream format the HAL settled on, an aggregate
@@ -1505,7 +1513,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.unlock()
     }
 
-    private func ingest(rms: Float) {
+    private func ingest(rms: Float, at now: Date = Date()) {
         if rms > 0 {
             lock.lock()
             let first = !_heardRealAudio
@@ -1516,14 +1524,26 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
                 onDiagnostic?("system audio recording permission: real audio is arriving, so it is granted")
             }
         }
-        let active = smoother.sample(rms: rms, at: Date())
+        let active = smoother.sample(rms: rms, at: now)
         publish(active: active, rms: rms)
+    }
+
+    /// Test hook: one audio block, as if the IOProc had delivered it.
+    func feedForTesting(rms: Float, at now: Date) {
+        callbackLock.lock()
+        ioProcCallbacks += 1
+        lastBufferNanos = DispatchTime.now().uptimeNanoseconds
+        callbackLock.unlock()
+        queue.sync { ingest(rms: rms, at: now) }
     }
 
     private func publish(active: Bool, rms: Float) {
         let now = Date()
         lock.lock()
-        _latest = AudioSignal(isActive: active, rms: rms, at: now, lastLoudAt: smoother.lastLoudAt)
+        let changed = active != _latest.isActive
+        _latest = AudioSignal(
+            isActive: active, rms: rms, at: now,
+            lastLoudAt: smoother.lastLoudAt, loudSince: smoother.loudStart)
         _lastPeak = max(_lastPeak, rms)
         if rms >= _levelHold || now.timeIntervalSince(_levelHoldAt) > Self.levelHoldWindow {
             _levelHold = rms
@@ -1535,6 +1555,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         // which floods the bounded log and wakes the UI 90 times a second.
         if case .active = _status { _status = .active(rms: rms) }
         lock.unlock()
+        if changed { onActivityChange?() }
     }
 
     private func setStatus(_ status: TapStatus) {
