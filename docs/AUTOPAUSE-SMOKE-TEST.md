@@ -44,7 +44,7 @@ repeatedly because it moved: `AutoPausePreferencesModel.Key` and
 One command that answers "does Auto-Pause actually pause Spotify when another app
 makes sound, and resume it when that sound stops, on the INSTANT preset?".
 `sh`-compatible, `set -eu`, coloured PASS/FAIL, non-zero exit on failure, and a
-summary table of every assertion with measured latency in milliseconds.
+summary table of every assertion with the reported-state latency in milliseconds.
 
 ```
 $ sh scripts/autopause-smoke.sh            # test the installed app
@@ -84,10 +84,29 @@ Env: `SONAR_APP`, `SONAR_BUNDLE_ID`, `SONAR_PREFS_DOMAIN`, `SPOTIFY_BUNDLE`,
 
 ### Measurement honesty
 
+**The script does not measure sound.** It times the `player state` that Spotify
+reports. A Core Audio tap on Spotify gave these medians (MacBook Pro M1 Pro,
+macOS 27.0, Spotify 1.3.6):
+
+| Measurement | "paused" against real silence | "playing" against real sound |
+|---|---|---|
+| Spotify's notification, Instant in Sonar 0.1.8, 12 cycles | about 75 ms after | about 90 ms before |
+| Notification, commands sent directly to Spotify, 10 cycles | 9 ms after | 24 ms before |
+| Polled `player state`, the same 10 cycles | 9 ms after | 1 ms before |
+
+The offset is small but it is not constant, so do not use it to correct a number. The
+real sound in those 12 Instant cycles: silent 478 ms (374-510) after the other sound
+starts, audible 577 ms (489-684) after it stops. A resume number from this script can be
+lower than the time to real sound, so it is not an upper bound for audio. The script
+prints this offset in its summary. It does not measure audio itself, because that needs
+the System Audio Recording permission for the terminal.
+
 `player state` is polled over AppleScript, so each sample costs a round trip. The
-script reports an **upper bound** and prints the **sampling quantum** beside every
-number (`playing->paused, sampled every 152 ms`) rather than implying a precision
-it does not have. `time.monotonic()` is used because every poll is a separate
+script prints the **sampling quantum** beside every number (`reported state
+playing->paused, sampled every 152 ms`). Each sample is timed after the read. That
+quantum is the larger error. In one run with a tap beside the script (22 December 2026,
+quantum 431-644 ms), the script reported 1194 ms and 991 ms while the real sound stopped
+at 677 ms and returned at 458 ms. `time.monotonic()` is used because every poll is a separate
 process and the clock has to be machine-wide.
 
 ## 2. What I verified without touching audio

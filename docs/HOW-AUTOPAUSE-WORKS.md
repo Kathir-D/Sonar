@@ -14,7 +14,8 @@ by accident, and each of them looked fine in code review.
 (26A428), Xcode 27 SDK. `file:line` citations are against that tree. Where a comment in
 the code disagrees with the code's behaviour, the behaviour wins and the comment is
 called out. Numbers attributed to a commit come from that commit's message, which is
-where they were recorded at the time; nothing was re-measured for this document.
+where they were recorded at the time; nothing was re-measured for this document,
+except the end-to-end table in §4, which states its own machine and versions.
 
 Related documents, each useful but each written from a narrower vantage point:
 [`AUTOPAUSE-ENGINE-AUDIT.md`](AUTOPAUSE-ENGINE-AUDIT.md) (a static review — its line
@@ -441,23 +442,39 @@ not meant to be. `scripts/system-sounds-smoke.py` checks all of this end to end.
 
 ### Measured end to end
 
-Measured with the end-to-end harness on macOS 27, timed **from the moment sound reaches the
-speakers**:
+Real sound, not reported state: a Core Audio tap on the other app and a tap on Spotify, timed
+from the first (or last) sample of the other sound. "Audible" means RMS above 0.0008 (about
+-62 dBFS). Medians, with the range in brackets. MacBook Pro M1 Pro (MacBookPro18,3), macOS 27.0
+(26A428), Spotify 1.3.6, December 2026:
 
-| Preset | To pause | To resume | Where the time goes |
+| Preset | Sonar | Other sound starts → Spotify silent | Other sound stops → Spotify audible |
 |---|---|---|---|
-| Instant | **~0.33 s** | **~0.32 s** | tap buffer + fusion's 0.1 s trigger dwell + AppleEvents |
-| Fade | **~3.3 s** | **~3.1 s** | 1 s trigger dwell + 2 s fade-out; 3 s quiet dwell + 2 s fade-in minus overlap |
+| Instant (12 cycles) | 0.1.8 | **478 ms** (374-510) | **577 ms** (489-684) |
+| Fade (5 cycles) | 0.1.8.1, before the fade-in fix | **2883 ms** (2683-2955) | **3987 ms** (3963-4099) |
+| Fade (5 cycles) | 0.1.8.1 with the fade-in fix | **2794 ms** (2682-2997) | **3418 ms** (3269-3597) |
 
-The Fade figures are exactly the two things the mode is made of: a 1 s dwell before acting
-(`AutoPausePreset.swift:46`) plus a 2 s fade (`:59-61`). Nothing is hiding in them.
+An older version of this section gave about 0.33 s and 0.32 s for Instant. Those figures did not
+hold when the sound itself was measured.
 
-The harness's own reported numbers for the same Instant run are 478 ms to pause and 468 ms
-to resume (commit `4026573`). Those are larger, and deliberately: the harness times from
-`afplay` being launched, which includes process spawn, and it reports an upper bound
-together with its sampling quantum rather than implying precision it does not have
-(`scripts/autopause-smoke.sh:1206-1217`). Its budgets are 2000 ms and 3000 ms
-(`scripts/autopause-smoke.sh:72-73`).
+The Fade figures are the parts the mode is made of: a 1 s dwell and a 2 s fade-out, then a 3 s
+quiet dwell and the start of a 2 s fade-in.
+
+**Why the Fade return was late.** Spotify starts fast: with a constant volume its first sound
+comes about 50 ms after `play`. The delay was in Sonar's fade-in:
+
+- a fixed 0.2 s wait and a state read between `play` and the fade, with the volume still at 0;
+- a fade that started from 0. Spotify outputs digital zero at `sound volume` 10 and below, so
+  the first steps (3, 6 and 9 for a user volume of 60) made no sound at all.
+
+Sent directly to Spotify, that sequence was audible about 0.88 s after `play`. The fade-in now
+starts immediately after `play`, from volume 10, and is audible about 0.38 s after it. It is
+still a 2 s fade in small steps, it ends on the user's exact volume, and it checks its
+generation before every step.
+
+`scripts/autopause-smoke.sh` does **not** measure sound. It polls the `player state` that
+Spotify reports. "Paused" can come up to about 75 ms after the real silence, and "playing" up
+to about 90 ms before the real sound (the spread is in
+[`AUTOPAUSE-SMOKE-TEST.md`](AUTOPAUSE-SMOKE-TEST.md)). Its budgets are 2000 ms and 3000 ms.
 
 ### The costs that were actually found
 
@@ -719,8 +736,8 @@ measuring the room rather than its own zeroes.
 ### The harness, and its numbers
 
 `scripts/autopause-smoke.sh` forces the Instant preset, plays a 1 kHz tone as "the other
-app", samples Spotify's player state throughout, and reports measured pause and resume
-latency against configurable budgets, with an `EXIT`/`INT`/`TERM` trap that always restores
+app", samples Spotify's reported player state throughout, and reports the time to "paused" and
+"playing" against configurable budgets, with an `EXIT`/`INT`/`TERM` trap that always restores
 Spotify and the preferences.
 
 Its own reported numbers for a passing Instant run (commit `4026573`):
@@ -729,8 +746,8 @@ Its own reported numbers for a passing Instant run (commit `4026573`):
 pause   478 ms      resume 468 ms      budgets 2000 ms / 3000 ms
 ```
 
-measured from `afplay` launch, sampled every 100 ms, reported as an upper bound with the
-sampling quantum printed beside it.
+measured from `afplay` launch, sampled every 100 ms, with the sampling quantum printed beside
+it. These are times of the state Spotify reports, not of sound (§4 gives the offset).
 
 ### The measurement traps, which are the real content of this section
 

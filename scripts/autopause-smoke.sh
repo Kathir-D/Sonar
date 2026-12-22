@@ -18,6 +18,9 @@
 #   - it only touches /Applications when you pass --install
 #   - it never quits an app it did not start, and it never resets a TCC grant
 #
+# WHAT THE NUMBERS ARE: the time until Spotify REPORTS "paused" or "playing".
+# They are not audio latency. See REPORTED_STATE_NOTE for the known offset.
+#
 # AUDIO IS A SHARED, GLOBAL RESOURCE: never run this while another test is
 # running on this Mac.
 #
@@ -80,6 +83,14 @@ SETTLE_SECONDS="${SETTLE_SECONDS:-8}"
 # alone, which is the right trade for a smoke test with a seconds-wide budget.
 POLL_INTERVAL="${POLL_INTERVAL:-0.1}"
 SPOTIFY_LAUNCH_TIMEOUT="${SPOTIFY_LAUNCH_TIMEOUT:-30}"
+
+# Spotify's reported state against its real sound, from a Core Audio tap on
+# Spotify (MacBook Pro M1 Pro, macOS 27.0, Spotify 1.3.6). Details and the
+# spread: docs/AUTOPAUSE-SMOKE-TEST.md. Not measured by this script: an audio
+# measurement needs the System Audio Recording grant for the terminal.
+REPORTED_STATE_NOTE='Times are for the player state that Spotify reports, not for sound.
+Known offset: "paused" can come up to about 75 ms after the real silence, and
+"playing" up to about 90 ms before the real sound. Polling adds more delay.'
 
 DO_BUILD=0
 DO_INSTALL=0
@@ -296,19 +307,20 @@ APPLESCRIPT
 # wait_for_state <wanted> <timeout_ms>
 # Sets WF_MATCH_TS (ms when the wanted state was first seen) and
 # WF_PREV_TS (ms of the last sample that was NOT the wanted state), so the
-# caller can report an upper bound plus the sampling quantum instead of
-# pretending the measurement is exact.
+# caller can report the sampling quantum instead of pretending the measurement
+# is exact. This is Spotify's reported state, not its sound.
 wait_for_state() {
     WF_MATCH_TS=''
     WF_PREV_TS=''
     _wf_prev_ms="$(now_ms)"
     _wf_deadline=$((_wf_prev_ms + $2))
     while :; do
+        # Timed after the read, so the number is never earlier than the report.
+        _wf_state="$(spotify_state)"
         _wf_now="$(now_ms)"
         if [ "$_wf_now" -gt "$_wf_deadline" ]; then
             return 1
         fi
-        _wf_state="$(spotify_state)"
         if [ "$_wf_state" = "$1" ]; then
             WF_MATCH_TS="$_wf_now"
             WF_PREV_TS="$_wf_prev_ms"
@@ -677,7 +689,7 @@ await_engine() {
 
 print_summary() {
     head1 'SUMMARY'
-    printf '%s\n' "${C_BOLD}STATUS  ASSERTION                        MEASURED   BUDGET    NOTES${C_RESET}"
+    printf '%s\n' "${C_BOLD}STATUS  ASSERTION                        REPORTED   BUDGET    NOTES${C_RESET}"
     while IFS="$(printf '\t')" read -r _name _status _lat _budget _detail; do
         [ -n "${_name:-}" ] || continue
         _ms="${_lat:--}"
@@ -696,6 +708,11 @@ print_summary() {
         printf '%s%-6s  %-30s  %-9s  %-8s  %s%s\n' \
             "$_c" "$_status" "$_name" "$_ms" "$_bg" "$C_RESET" "$_detail"
     done < "$RESULTS"
+    printf '\n%s\n' "$REPORTED_STATE_NOTE"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '\n%s\n' "Dry run: nothing was tested."
+        return 0
+    fi
     if [ "$ASSERT_PHASE_DONE" -ne 2 ]; then
         # Only the last phase proves the feature works; treat a phase that
         # never finished as a failure even if every setup step passed.
@@ -870,9 +887,13 @@ WHAT IT NEEDS FROM YOU
     Sonar.
   * Sonar needs Screen & System Audio Recording and Automation for Spotify
     before Auto-Pause can switch on at all. The script cannot grant those.
-  * Polling `player state` over AppleScript costs ~50-100 ms, so a reported
-    latency is an upper bound accurate to one poll interval plus one osascript
-    round trip. The summary prints that quantum next to every number.
+
+WHAT THE NUMBERS MEAN
+  * The script times the player state that Spotify reports. It does not
+    measure sound. "Paused" can come up to about 75 ms after the real silence,
+    and "playing" up to about 90 ms before the real sound.
+  * Polling costs one poll interval plus one osascript round trip. The summary
+    prints that quantum next to every number.
 USAGE
 }
 
@@ -1221,11 +1242,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$SKIP_ASSERT" -eq 0 ] && [ "$SKIP_TONE" -eq 0 ] &&
         say "Spotify reported 'paused' at ${WF_MATCH_TS} ms."
         if [ "$PAUSE_LATENCY_MS" -le "$PAUSE_THRESHOLD_MS" ]; then
             note_result 'spotify-paused' PASS "$PAUSE_LATENCY_MS" "$PAUSE_THRESHOLD_MS" \
-                "playing->paused, sampled every ${PAUSE_QUANTUM_MS} ms"
+                "reported state playing->paused, sampled every ${PAUSE_QUANTUM_MS} ms"
         else
             bump
             note_result 'spotify-paused' FAIL "$PAUSE_LATENCY_MS" "$PAUSE_THRESHOLD_MS" \
-                "playing->paused took too long (sampled every ${PAUSE_QUANTUM_MS} ms)"
+                "reported state playing->paused took too long (sampled every ${PAUSE_QUANTUM_MS} ms)"
         fi
     else
         bump
@@ -1251,11 +1272,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$SKIP_ASSERT" -eq 0 ] && [ "$SKIP_TONE" -eq 0 ] &&
         say "Spotify reported 'playing' at ${WF_MATCH_TS} ms."
         if [ "$RESUME_LATENCY_MS" -le "$RESUME_THRESHOLD_MS" ]; then
             note_result 'spotify-resumed' PASS "$RESUME_LATENCY_MS" "$RESUME_THRESHOLD_MS" \
-                "paused->playing, sampled every ${RESUME_QUANTUM_MS} ms"
+                "reported state paused->playing, sampled every ${RESUME_QUANTUM_MS} ms"
         else
             bump
             note_result 'spotify-resumed' FAIL "$RESUME_LATENCY_MS" "$RESUME_THRESHOLD_MS" \
-                "paused->playing took too long (sampled every ${RESUME_QUANTUM_MS} ms)"
+                "reported state paused->playing took too long (sampled every ${RESUME_QUANTUM_MS} ms)"
         fi
     else
         bump
