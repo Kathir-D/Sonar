@@ -31,7 +31,9 @@ final class SonarEngineHost: ObservableObject {
     /// readout next to the sensitivity slider.
     @Published private(set) var otherAppsLevel: Float = 0
     @Published private(set) var lastEventText = "—"
-    @Published private(set) var pollActive = false
+    /// Nil while poll has no current result, which is normal while the tap
+    /// decides: the engine does not scan then.
+    @Published private(set) var pollActive: Bool?
     @Published private(set) var loudCountdown: TimeInterval?
     @Published private(set) var quietCountdown: TimeInterval?
     /// Which detector the engine is actually using. `.poll` means Sonar cannot
@@ -164,7 +166,7 @@ final class SonarEngineHost: ObservableObject {
         let tap = controller.tap?.latestSignal
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.pollActive = poll?.isActive == true
+            self.pollActive = poll?.isActive
             self.tapRMS = tap?.rms ?? self.controller.tap?.lastRMS ?? 0
             self.otherAppsLevel = self.tapIsOperational ? (self.controller.tap?.recentLevel ?? 0) : 0
             let now = Date()
@@ -227,7 +229,7 @@ final class SonarEngineHost: ObservableObject {
         }
         guard let tap = controller.tap else {
             tapStatusText = "Tap off (poll-only)"
-            uiState = pollActive ? .listening : .idle
+            uiState = pollActive == true ? .listening : .idle
             return
         }
         switch tap.status {
@@ -250,7 +252,7 @@ final class SonarEngineHost: ObservableObject {
             uiState = .tapUnavailable
         case .idle:
             tapStatusText = "Tap idle"
-            uiState = pollActive ? .listening : .idle
+            uiState = pollActive == true ? .listening : .idle
         }
     }
 }

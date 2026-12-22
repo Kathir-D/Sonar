@@ -43,13 +43,18 @@ public protocol HybridDetector: Sendable {
     func stop()
 }
 
-/// A detector the engine can re-scan synchronously on its own tick.
+/// A detector the engine asks to re-scan on its own tick.
 ///
-/// The poll backend is polled this way (a cheap on-demand process scan). The
-/// tap backend pushes instead, so it stays on plain `HybridDetector`.
+/// The poll backend is polled this way, but only while the tap cannot decide:
+/// a process scan costs much more than the tap. The tap backend pushes instead,
+/// so it stays on plain `HybridDetector`.
 public protocol RefreshingDetector: HybridDetector {
-    /// Re-scan now, publish, and return the fresh signal.
-    func refresh() -> AudioSignal
+    /// Schedule a re-scan when one is due and return the last result, or nil
+    /// when no scan has finished since the start or the last `suspend()`.
+    func refresh() -> AudioSignal?
+    /// Drop the last result, and the result of a scan still running, because
+    /// nobody will refresh them for a while. Cheap, so it is safe every tick.
+    func suspend()
     /// User source-selection rules, applied while refreshing.
     var filter: SourceFilter { get set }
 }

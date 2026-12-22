@@ -46,8 +46,8 @@ public enum EngineEvent: Sendable, Equatable {
 
 /// Orchestrates poll + tap detectors, fusion, and the fade adapter.
 ///
-/// - Ticks every `tickInterval` (0.1 s): poll refresh, tap latest, fusion
-///   evaluate, duck/restore/reconcile.
+/// - Ticks every `tickInterval` (0.1 s): tap latest (or a poll refresh when
+///   the tap is not live), fusion evaluate, duck/restore/reconcile.
 /// - Owns nothing Spotify-side itself; all playback goes through
 ///   `SpotifyFadeAdapter` (ownership, generations, serial queue).
 /// - If the tap reports `.unavailable`/`.denied`, the engine keeps running
@@ -78,6 +78,8 @@ public final class AutoPauseController: @unchecked Sendable {
             guard newValue != oldValue else { return }
             queue.async { [weak self] in
                 self?.fusion.reset()
+                // Same for the last scan: no tick replaces it while switched off.
+                self?.poll.suspend()
                 self?.candidateAnnounced = false
                 // A takeover belongs to the episode it happened in. Switched
                 // off, no tick reaches `.quiet` to clear it, so it would
@@ -286,8 +288,7 @@ public final class AutoPauseController: @unchecked Sendable {
         // over-released and the next tick reads freed memory.
         autoreleasepool {
             guard enabled else { return }
-            // Always refresh poll: it feeds the diagnostics UI. But poll can
-            // only ask "does this process hold the audio output?", never "is
+            // Poll can only ask "does this process hold the audio output?", never "is
             // it making sound" - 45s of pure digital silence reads as loud,
             // and an app holding the device (a paused browser tab) reads as
             // loud for as long as it holds it. Measured on macOS 27: a browser
@@ -295,7 +296,6 @@ public final class AutoPauseController: @unchecked Sendable {
             // clearly sees the sound. So while the tap is live it is the only
             // signal that gets a vote, and poll is the fallback rather than a
             // second opinion to overrule it.
-            let pollSignal = poll.refresh()
             // `isCapturing`, not "the tap exists": a tap that never delivers
             // buffers measures nothing, and trusting it would mean never
             // pausing at all.
@@ -317,6 +317,17 @@ public final class AutoPauseController: @unchecked Sendable {
                 }
             }
             let tapIsLive = tapIsUsable && (tap?.captureIsAuthorized ?? true) && (tap?.isCapturing ?? false)
+            // Each scan makes coreaudiod work much harder than the tap does, so
+            // do not scan for a result that gets no vote. `suspend()` also drops
+            // the last result: after a fallback, poll decides only from a scan
+            // that started after the tap stopped being live.
+            let pollSignal: AudioSignal?
+            if tapIsLive {
+                poll.suspend()
+                pollSignal = nil
+            } else {
+                pollSignal = poll.refresh()
+            }
             // A tap that is mid-rebuild is not the same as a tap that is
             // unavailable, and `isCapturing` cannot tell them apart: it is false
             // for the whole second or two a build takes. Letting poll decide
@@ -350,8 +361,11 @@ public final class AutoPauseController: @unchecked Sendable {
                 decision = .hold
             } else if tapIsLive {
                 decision = fusion.evaluate(poll: nil, tap: tap?.latestSignal)
-            } else {
+            } else if let pollSignal {
                 decision = fusion.evaluate(poll: pollSignal, tap: nil)
+            } else {
+                // No fresh scan yet: no evidence, so no pause and no resume.
+                decision = .hold
             }
             // Validate ownership on every tick, not only on `.hold`.
             //
@@ -381,7 +395,7 @@ public final class AutoPauseController: @unchecked Sendable {
                     "tick: \(String(format: "%.1f", Double(tickCounter) / elapsed)) Hz "
                         + "detector=\(_drivingDetector.rawValue) "
                         + "mode=\(adapter.mode.rawValue) tap=\(String(format: "%.4f", tap?.lastRMS ?? 0)) "
-                        + "poll=\(pollSignal.isActive ? "loud" : "quiet") decision=\(decision) "
+                        + "poll=\(pollSignal.map { $0.isActive ? "loud" : "quiet" } ?? "none") decision=\(decision) "
                         + "active=\(String(format: "%.1f", fusion.activeDuration))s "
                         + "quiet=\(String(format: "%.1f", fusion.quietDuration))s owned=\(adapter.isOwned)"
                 )

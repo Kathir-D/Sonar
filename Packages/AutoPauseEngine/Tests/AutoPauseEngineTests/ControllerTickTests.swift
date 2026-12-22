@@ -10,8 +10,7 @@ import Testing
 /// Two things are pinned here:
 /// - the tick's own mechanics (one event per episode, disabled behaviour,
 ///   re-arming after stop), and
-/// - that poll is refreshed every tick even when it is not the deciding
-///     detector, because the diagnostics list depends on it.
+/// - that poll is refreshed on every tick while no tap is live.
 ///
 /// The detector *preference* (tap vs poll) lives in
 /// `ControllerDetectorPreferenceTests.swift`.
@@ -22,20 +21,28 @@ import Testing
 final class RecordingPoll: RefreshingDetector, @unchecked Sendable {
     let name = "recording-poll"
     var filter = SourceFilter()
-    var signal = AudioSignal(isActive: false, rms: nil)
+    /// What a finished scan reports. Nil stands for "no scan has finished".
+    var signal: AudioSignal? = AudioSignal(isActive: false, rms: nil)
     var latestSignal: AudioSignal? { signal }
     private let lock = NSLock()
     private var _refreshCount = 0
     private var _startCount = 0
     private var _stopCount = 0
+    private var _suspendCount = 0
 
     var refreshCount: Int { lock.lock(); defer { lock.unlock() }; return _refreshCount }
     var startCount: Int { lock.lock(); defer { lock.unlock() }; return _startCount }
     var stopCount: Int { lock.lock(); defer { lock.unlock() }; return _stopCount }
 
+    var suspendCount: Int { lock.lock(); defer { lock.unlock() }; return _suspendCount }
+
     func start() { lock.lock(); _startCount += 1; lock.unlock() }
     func stop() { lock.lock(); _stopCount += 1; lock.unlock() }
-    func refresh() -> AudioSignal {
+    func suspend() {
+        lock.lock(); _suspendCount += 1; lock.unlock()
+        signal = nil
+    }
+    func refresh() -> AudioSignal? {
         lock.lock(); _refreshCount += 1; lock.unlock()
         return signal
     }
@@ -239,8 +246,7 @@ private func scriptedController(
 }
 
 @Test func controllerRefreshesPollOnEveryTick() {
-    // Poll is refreshed unconditionally because it feeds the diagnostics UI
-    // ("watching: Chrome") even when the tap is the one making decisions.
+    // With no live tap, poll is the only detector.
     let poll = RecordingPoll()
     let log = EngineEventLog()
     let controller = scriptedController(log, poll: poll)

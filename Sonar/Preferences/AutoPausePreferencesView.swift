@@ -1090,7 +1090,7 @@ struct AutoPausePreferencesView: View {
     private var diagnosticsSection: some View {
         Section {
             LabeledContent("Detector", value: drivingDetectorText)
-            LabeledContent("Poll detector", value: host.pollActive ? "loud" : "quiet")
+            LabeledContent("Poll detector", value: host.pollActive.map { $0 ? "loud" : "quiet" } ?? "not in use")
             LabeledContent("Tap RMS", value: String(format: "%.3f", host.tapRMS))
             if let t = host.loudCountdown {
                 LabeledContent("Duck in", value: String(format: "%.1f s", t))

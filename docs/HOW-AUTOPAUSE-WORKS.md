@@ -40,8 +40,8 @@ numbers are pinned to an older tree),
 
 Sonar ticks a decision loop ten times a second
 (`Packages/AutoPauseEngine/Sources/AutoPauseEngine/AutoPauseController.swift:62`). Each
-tick refreshes two detectors of "is some other app making sound", combines them through a
-streak state machine, and if the answer is sustained, hands Spotify to an adapter that
+tick reads one of two detectors of "is some other app making sound" (the tap, or the poll
+when the tap is not live), runs it through a streak state machine, and if the answer is sustained, hands Spotify to an adapter that
 fades the volume, pauses, and remembers that it did.
 
 ```mermaid
@@ -105,6 +105,13 @@ reports loud for as long as the app holds the device.
 | Sees a paused video | yes (loud) | no (quiet) |
 | Sees a browser *playing* video | no (measured) | yes |
 | Sees 45 s of digital silence | yes (loud) | no |
+
+The poll scans only while the tap is not live, at most 4 times a second. One scan reads a
+property of every audio process, and at 4 Hz that costs coreaudiod about ten times what the
+tap costs. While the tap is live the engine calls `PollDetector.suspend()`, which also drops
+the last result. After a fallback the engine therefore **holds** until a scan that started
+after the fallback has finished: an old result can neither pause nor resume the music. The
+`tick:` log line then reads `poll=none`, and Diagnostics shows *Poll detector: not in use*.
 
 ### What that costs in poll-only mode
 
@@ -771,13 +778,11 @@ decision loop, the streak boundaries, the metering maths including non-interleav
 buffers — which is what a tap actually delivers — the adapter's ownership rules, and the
 detector-preference contract.
 
-It has one honest hole, which is worth knowing before you trust a green run: the positive
-half of the tap contract — *a capturing tap takes the vote and poll cannot overrule it* —
-is not testable, because `AutoPauseController.tap` is the concrete `TapDetector?` and there
-is no way to inject a capturing fake (audit §5 rank 1, `AGENT-TESTS-REPORT.md` §3.7). Two
-tests are written and parked behind `#if TAP_FAKES` awaiting a `TapSignalSource` seam.
+That includes the positive half of the tap contract — *a capturing tap takes the vote and
+poll cannot overrule it*. `TapDetector.setStateForTesting` stands in for the live tap there,
+so a green run does not prove that a real tap delivers buffers.
 
-Two more caveats about the suite: `TapDetectorTests.swift:135-145` calls `TapDetector().start()`
+One more caveat about the suite: `TapDetectorTests.swift:135-145` calls `TapDetector().start()`
 unconditionally, so **every `swift test` run attempts a real tap build** — it may create and
 destroy a private aggregate device and may raise the screen-recording prompt. It should be
 env-gated like its two neighbours. And the shipped tests are the only thing standing between

@@ -19,7 +19,8 @@ private final class HookPoll: RefreshingDetector, @unchecked Sendable {
     let onRefresh = Locked<(() -> Void)?>(nil)
     func start() {}
     func stop() {}
-    func refresh() -> AudioSignal {
+    func suspend() {}
+    func refresh() -> AudioSignal? {
         let hook = onRefresh.withLock { h in defer { h = nil }; return h }
         hook?()
         return AudioSignal(isActive: true, rms: nil)

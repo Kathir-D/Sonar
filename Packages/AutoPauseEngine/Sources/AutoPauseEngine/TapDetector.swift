@@ -567,6 +567,18 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         return age < Self.captureFreshness
     }
 
+    /// Test hook: put the detector in a state only real hardware reaches.
+    func setStateForTesting(capturing: Bool, rebuilding: Bool = false, loud: Bool = false) {
+        callbackLock.lock()
+        ioProcCallbacks = capturing ? 1 : 0
+        lastBufferNanos = capturing ? DispatchTime.now().uptimeNanoseconds : 0
+        callbackLock.unlock()
+        lock.lock()
+        _isRebuilding = rebuilding
+        _latest = AudioSignal(isActive: loud, rms: loud ? 0.5 : 0)
+        lock.unlock()
+    }
+
     /// How long a buffer keeps proving the tap alive. Comfortably longer than
     /// the ~11 ms buffer period, short enough that a tap which goes silent is
     /// reported within a second instead of at the next app restart.

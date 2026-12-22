@@ -118,7 +118,8 @@ private final class StubPoll: RefreshingDetector, @unchecked Sendable {
     var filter = SourceFilter()
     func start() {}
     func stop() {}
-    func refresh() -> AudioSignal { AudioSignal(isActive: false) }
+    func suspend() {}
+    func refresh() -> AudioSignal? { AudioSignal(isActive: false) }
 }
 
 // MARK: - Spotify reports a pause late
