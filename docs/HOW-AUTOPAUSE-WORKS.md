@@ -480,7 +480,8 @@ from the first (or last) sample of the other sound. "Audible" means RMS above 0.
 
 | Preset | Sonar | Other sound starts → Spotify silent | Other sound stops → Spotify audible |
 |---|---|---|---|
-| Instant (12 cycles) | 0.1.8 | **478 ms** (374-510) | **577 ms** (489-684) |
+| Instant (2 runs of 8 cycles) | 0.1.8.1, timer only | **498 and 544 ms** (411-605) | **480 and 470 ms** (416-512) |
+| Instant (2 runs of 8 cycles) | 0.1.8.1, decisions follow the sound | **415 and 416 ms** (402-434) | **428 and 429 ms** (415-447) |
 | Fade (5 cycles) | 0.1.8.1, before the fade-in fix | **2883 ms** (2683-2955) | **3987 ms** (3963-4099) |
 | Fade (5 cycles) | 0.1.8.1 with the fade-in fix | **2794 ms** (2682-2997) | **3418 ms** (3269-3597) |
 
