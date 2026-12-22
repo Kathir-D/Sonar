@@ -433,6 +433,7 @@ public final class AutoPauseController: @unchecked Sendable {
             drivingDetector = tapIsLive ? .tap : .poll
             let decision: FusionDecision
             if tapIsRebuilding {
+                fusion.tapWasInterrupted()
                 decision = .hold
             } else if tapIsLive {
                 decision = fusion.evaluate(poll: nil, tap: tap?.latestSignal)

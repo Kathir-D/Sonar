@@ -104,6 +104,12 @@ public struct FusionState: Sendable {
         return deadline
     }
 
+    /// The tap measured nothing for a while (a rebuild). Its last-loud time is
+    /// from before that gap, so the next quiet streak must not start there.
+    public mutating func tapWasInterrupted() {
+        loudWasTap = false
+    }
+
     /// Reset both streaks (mode change, enable/disable, sleep/wake).
     public mutating func reset() {
         loudSince = nil

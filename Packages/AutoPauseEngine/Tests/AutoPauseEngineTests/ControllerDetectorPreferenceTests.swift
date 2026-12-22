@@ -269,6 +269,7 @@ private func unstartedTapController(
     poll.signal = AudioSignal(isActive: true, rms: nil)
     for _ in 0..<3 { controller.tick() }
     #expect(log.candidates.isEmpty, "poll decided during a rebuild")
+    #expect(poll.refreshCount == 0, "the scan result gets no vote during a rebuild")
 }
 
 @Test func drivingDetectorIsStableAcrossRepeatedTicks() {

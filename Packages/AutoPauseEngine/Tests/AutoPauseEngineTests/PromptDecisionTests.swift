@@ -54,6 +54,15 @@ private let silent = AudioSignal(isActive: false, rms: 0)
     #expect(fusion.nextDeadline(after: at(0.375)) == at(1))
 }
 
+@Test func aRebuildDuringASoundDoesNotCountAsQuiet() {
+    // No block arrived for 2 s, so the tap reports quiet before the first new one.
+    var fusion = FusionState(activeDuration: 0, quietDuration: 0.3)
+    _ = fusion.evaluate(poll: nil, tap: loud(since: 0, last: 1), now: at(1))
+    fusion.tapWasInterrupted()
+    let stale = AudioSignal(isActive: false, rms: 0, at: at(3), lastLoudAt: at(1))
+    #expect(fusion.evaluate(poll: nil, tap: stale, now: at(3)) == .hold)
+}
+
 // MARK: - Fusion: clicks
 
 /// Feeds 10 ms blocks through the real smoother with the app's settings and

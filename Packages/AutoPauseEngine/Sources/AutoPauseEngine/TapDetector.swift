@@ -1641,7 +1641,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         lock.lock()
         let last = _latest
         lock.unlock()
-        guard now.timeIntervalSince(last.at) >= config.quietCheckInterval else { return }
+        guard now.timeIntervalSince(last.at) >= smoother.config.quietCheckInterval else { return }
         let active = smoother.reevaluate(at: now)
         if active != last.isActive { publish(active: active, rms: last.rms ?? 0) }
     }

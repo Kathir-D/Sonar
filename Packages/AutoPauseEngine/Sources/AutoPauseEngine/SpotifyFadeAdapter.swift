@@ -770,8 +770,10 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             let playedAt = Date()
             // No wait here: Spotify is still at the ducked volume, so a wait
             // is only added silence. The fade checks the generation before
-            // every step, so a duck that lands now still wins.
+            // every step, so a duck that lands now still wins. With no fade
+            // there is no such time, so wait as Instant does.
             fadeIn(to: owned.volume ?? 100, generation: generation)
+            if fadeInDuration <= 0 { settle() }
             guard generation == currentGeneration() else {
                 // Spotify can still report "paused" just after `play`. That
                 // duck would read it, put the full volume back and not pause.
