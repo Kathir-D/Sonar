@@ -424,7 +424,9 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// without having to restart Sonar. TCC flips live, but a tap that failed
     /// once stays failed until something asks it to try again.
     private var retryDelay: TimeInterval = 5
-    private var retryScheduled = false
+    /// The one pending retry. Cancelled by a stop and by every build, so an old
+    /// one cannot start a build with no wait after a newer failure.
+    private var pendingRetry: DispatchWorkItem?
     /// How many times the *timer* has retried a build. Bounded, because each
     /// attempt is expensive - a full process enumeration, an aggregate, up to 3 s
     /// waiting for it to come alive and up to 2 s waiting for buffers - and
@@ -704,7 +706,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             guard let self else { return }
             self.running = false
             self.rebuildScheduled = false
-            self.retryScheduled = false
+            self.cancelRetry()
             self.lastTargets = nil
             self.tearDownTap()
             // The next start can be hours away. Sound heard before this stop
@@ -864,6 +866,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         case .build:
             break
         }
+        cancelRetry()
         lastBuildAt = Date()
         lastTargets = wanted
         // Whatever is running now is about to be replaced, so whatever verified
@@ -903,7 +906,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// relaunched, because the one build that failed is the only one that ever
     /// runs.
     private func scheduleRetry() {
-        guard running, !retryScheduled else { return }
+        guard running, pendingRetry == nil else { return }
         guard retryAttempts < Self.retryAttemptLimit else {
             // Not a permanent decision: waking, a rules change, and a
             // successful build all reset the count, so this only stops an idle
@@ -915,17 +918,23 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             return
         }
         retryAttempts += 1
-        retryScheduled = true
         let delay = retryDelay
         retryDelay = min(30, retryDelay * 1.5)
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.retryScheduled = false
+            self.pendingRetry = nil
             guard self.running else { return }
             if case .unavailable = self.status {
                 self.rebuildIfNeeded(reason: .retry, force: true)
             }
         }
+        pendingRetry = retry
+        queue.asyncAfter(deadline: .now() + delay, execute: retry)
+    }
+
+    private func cancelRetry() {
+        pendingRetry?.cancel()
+        pendingRetry = nil
     }
 
     /// What the tap should capture, resolved from bundle rules to Core Audio
