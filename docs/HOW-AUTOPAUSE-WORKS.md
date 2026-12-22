@@ -377,6 +377,28 @@ poll for as long as the room is quiet, and poll cannot tell silence from sound â
 report a paused video as loud. A quiet room has to be a decision the tap is allowed to
 make.
 
+### When the tap runs, and what it does to idle sleep
+
+A running IOProc makes coreaudiod hold a `PreventUserIdleSystemSleep` assertion for the
+process, even when every sample is zero. In the field that kept a Mac awake for 180 hours
+with nothing playing. Two rules stop it:
+
+- **`allowIdleSleep()` sets `kAudioHardwarePropertySleepingIsAllowed` before the IOProc
+  starts**, on every build. The tap keeps its full callback rate and coreaudiod holds no
+  assertion for Sonar. The app that plays sound still holds its own. A failure is logged
+  and the build continues.
+- **The tap exists only while Auto-Pause is on.** The `enabled` setter in
+  `AutoPauseController` starts and stops it. `TapDetector.start()` opens the same bounded
+  hold that sleep/wake uses, so poll does not decide while the tap is built.
+
+The permissions pane needs a tap in one case while Auto-Pause is off: "Grantâ€¦". Creating a
+tap raises the system prompt, and real audio through it is the only proof of the grant until
+a relaunch. `SonarEngineHost.runTapForPermission()` runs one until it has that proof, for at
+most two minutes. The proof is kept after the tap is released
+(`SonarPermissions.captureGrantProven`), or the switch would refuse to turn on again.
+
+To check: `pmset -g assertions` must show no `Created for PID: <Sonar's pid>` line.
+
 ### A log sentence is not a target
 
 `TapTargets.==` is hand-written to compare the four fields that decide what the tap

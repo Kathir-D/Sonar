@@ -48,6 +48,8 @@ public enum EngineEvent: Sendable, Equatable {
 ///
 /// - Ticks every `tickInterval` (0.1 s): poll refresh, tap latest, fusion
 ///   evaluate, duck/restore/reconcile.
+/// - Runs the tap only while `enabled` is true. A running tap costs CPU, and the
+///   app that owns it is listed as recording system audio.
 /// - Owns nothing Spotify-side itself; all playback goes through
 ///   `SpotifyFadeAdapter` (ownership, generations, serial queue).
 /// - If the tap reports `.unavailable`/`.denied`, the engine keeps running
@@ -67,6 +69,10 @@ public final class AutoPauseController: @unchecked Sendable {
             return _enabled
         }
         set {
+            // The tap runs only while Auto-Pause is on. It starts before a tick
+            // can see "on", so that tick holds for the build and poll does not
+            // decide.
+            if started, newValue != enabled { setTapRunning(newValue) }
             enabledLock.lock()
             let oldValue = _enabled
             _enabled = newValue
@@ -83,8 +89,17 @@ public final class AutoPauseController: @unchecked Sendable {
                 // off, no tick reaches `.quiet` to clear it, so it would
                 // otherwise outlive the switch-off.
                 self?.suppressDuckUntilQuiet = false
+                // No tick updates this while off, and the tap is released.
+                if !newValue { self?._drivingDetector = .poll }
             }
         }
+    }
+    /// True between `start()` and `stop()`. Set on the caller's thread (main).
+    private var started = false
+    /// Internal, not private, so tests can check the calls without building a
+    /// real tap.
+    lazy var setTapRunning: (Bool) -> Void = { [weak self] run in
+        if run { self?.tap?.start() } else { self?.tap?.stop() }
     }
     private let enabledLock = NSLock()
     private var _enabled = true
@@ -200,7 +215,8 @@ public final class AutoPauseController: @unchecked Sendable {
             )
         }
         poll.start()
-        tap?.start()
+        started = true
+        if enabled { setTapRunning(true) }
         timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + tickInterval, repeating: tickInterval)
@@ -236,7 +252,8 @@ public final class AutoPauseController: @unchecked Sendable {
         timer?.cancel()
         timer = nil
         poll.stop()
-        tap?.stop()
+        started = false
+        setTapRunning(false)
         fusion.reset()
         lastReconcileAt = nil
         candidateAnnounced = false
