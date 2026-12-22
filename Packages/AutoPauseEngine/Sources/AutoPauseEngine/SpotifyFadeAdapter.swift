@@ -898,7 +898,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             setVolumeSync(target, generation: generation)
             return
         }
-        let start = max(control.volume() ?? target, floor)
+        let start = max(control.volume() ?? floor, floor)
         let steps = max(1, Int(duration / fadeStepInterval))
         for i in 1...steps {
             guard generation == currentGeneration() else { return }

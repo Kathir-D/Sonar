@@ -54,15 +54,6 @@ private let silent = AudioSignal(isActive: false, rms: 0)
     #expect(fusion.nextDeadline(after: at(0.375)) == at(1))
 }
 
-@Test func aRebuildDuringASoundDoesNotCountAsQuiet() {
-    // No block arrived for 2 s, so the tap reports quiet before the first new one.
-    var fusion = FusionState(activeDuration: 0, quietDuration: 0.3)
-    _ = fusion.evaluate(poll: nil, tap: loud(since: 0, last: 1), now: at(1))
-    fusion.tapWasInterrupted()
-    let stale = AudioSignal(isActive: false, rms: 0, at: at(3), lastLoudAt: at(1))
-    #expect(fusion.evaluate(poll: nil, tap: stale, now: at(3)) == .hold)
-}
-
 // MARK: - Fusion: clicks
 
 /// Feeds 10 ms blocks through the real smoother with the app's settings and
@@ -202,4 +193,23 @@ private struct Rig {
     // Blocks that stop arriving still end the run.
     tap.checkForSilenceForTesting(at: Date().addingTimeInterval(0.2))
     #expect(tap.latestSignal?.isActive == false)
+}
+
+@Test func aTapRebuildDuringASoundDoesNotResumeOverIt() {
+    let rig = Rig(active: 0, quiet: 10)
+    // The last block before the build is older than the resume delay.
+    rig.tap.feedForTesting(rms: 0.2, at: Date().addingTimeInterval(-30))
+    #expect(rig.ducked.wait(timeout: .now() + 10) == .success)
+    // The first new buffers arrive before the build ends.
+    rig.tap.setStateForTesting(capturing: true, rebuilding: true, loud: true)
+    rig.controller.tickOnEngineQueue()
+    #expect(rig.controller.drivingDetector == .poll)
+    #expect(rig.controller.fusion.loudStreakStart == nil)
+    // After the build: a tick on the old signal, then the quiet timer.
+    rig.tap.setStateForTesting(capturing: true, loud: true)
+    rig.controller.tickOnEngineQueue()
+    rig.tap.checkForSilenceForTesting(at: Date().addingTimeInterval(0.5))
+    rig.controller.waitUntilIdleForTesting()
+    #expect(rig.tap.latestSignal?.isActive == false)
+    #expect(!rig.spotify.calls.contains("play"))
 }

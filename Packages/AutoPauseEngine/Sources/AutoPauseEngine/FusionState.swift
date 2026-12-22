@@ -79,14 +79,17 @@ public struct FusionState: Sendable {
             case (false, false): return .hold // unreachable
             }
         } else {
+            let loudStart = loudSince
             loudSince = nil
             if quietSince == nil {
                 // Count the quiet from the last moment sound was actually
                 // heard, when the detector knows it. The tap bridges short gaps
                 // before it reports quiet; starting the clock only then would add
                 // that bridge on top of the user's resume delay every time.
+                // Never before the loud streak itself: after a tap rebuild the
+                // last-loud time can be from before the build.
                 if loudWasTap, let heard = tap?.lastLoudAt, heard <= now {
-                    quietSince = heard
+                    quietSince = max(heard, loudStart ?? heard)
                 } else {
                     quietSince = now
                 }
@@ -104,13 +107,7 @@ public struct FusionState: Sendable {
         return deadline
     }
 
-    /// The tap measured nothing for a while (a rebuild). Its last-loud time is
-    /// from before that gap, so the next quiet streak must not start there.
-    public mutating func tapWasInterrupted() {
-        loudWasTap = false
-    }
-
-    /// Reset both streaks (mode change, enable/disable, sleep/wake).
+    /// Reset both streaks (enable/disable, stop, tap rebuild).
     public mutating func reset() {
         loudSince = nil
         quietSince = nil
