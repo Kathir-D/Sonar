@@ -14,7 +14,8 @@ by accident, and each of them looked fine in code review.
 (26A428), Xcode 27 SDK. `file:line` citations are against that tree. Where a comment in
 the code disagrees with the code's behaviour, the behaviour wins and the comment is
 called out. Numbers attributed to a commit come from that commit's message, which is
-where they were recorded at the time; nothing was re-measured for this document.
+where they were recorded at the time; nothing was re-measured for this document,
+except the end-to-end table in §4, which states its own machine and versions.
 
 Related documents, each useful but each written from a narrower vantage point:
 [`AUTOPAUSE-ENGINE-AUDIT.md`](AUTOPAUSE-ENGINE-AUDIT.md) (a static review — its line
@@ -38,10 +39,12 @@ numbers are pinned to an older tree),
 
 ## What the feature does
 
-Sonar ticks a decision loop ten times a second
-(`Packages/AutoPauseEngine/Sources/AutoPauseEngine/AutoPauseController.swift:62`). Each
-tick refreshes two detectors of "is some other app making sound", combines them through a
-streak state machine, and if the answer is sustained, hands Spotify to an adapter that
+Sonar ticks a decision loop ten times a second (`tickInterval` in
+`Packages/AutoPauseEngine/Sources/AutoPauseEngine/AutoPauseController.swift`), and also at
+once when the tap turns loud or quiet and when the running delay ends. Each
+tick reads one of two detectors of "is some other app making sound" (the tap, or the poll
+when the tap is not live), runs it through a streak state machine, and if the answer is
+sustained, hands Spotify to an adapter that
 fades the volume, pauses, and remembers that it did.
 
 ```mermaid
@@ -51,8 +54,8 @@ flowchart TD
     B --> C["Private aggregate device<br/>tap list supplied at creation"]
     C --> D["IOProc on its own queue<br/>sonar.tap-detector.io"]
     D --> E["RMS per audio block<br/>TapMeter.rms, format read back from the HAL"]
-    E --> F["TapSmoother: 'is it loud right now'<br/>hysteresis 0.15 s, dwell 0 s"]
-    F -->|"only while buffers arrived in the last 1 s"| G["Fusion streaks<br/>loud: OR, quiet: AND<br/>10 Hz tick"]
+    E --> F["TapSmoother: 'is it loud right now'<br/>gap bridge 0.35 s, dwell 0 s"]
+    F -->|"only while buffers arrived in the last 1 s"| G["Fusion streaks<br/>loud: OR, quiet: AND<br/>10 Hz tick + tap wake-ups"]
     P -.->|"fallback only; never a second opinion"| G
     G -->|"loud for >= activeDuration"| H["Decision: .candidate"]
     G -->|"quiet for >= quietDuration"| I["Decision: .quiet"]
@@ -105,6 +108,13 @@ reports loud for as long as the app holds the device.
 | Sees a paused video | yes (loud) | no (quiet) |
 | Sees a browser *playing* video | no (measured) | yes |
 | Sees 45 s of digital silence | yes (loud) | no |
+
+The poll scans only while the tap is not live, at most 4 times a second. One scan reads a
+property of every audio process, and at 4 Hz that costs coreaudiod about ten times what the
+tap costs. While the tap is live the engine calls `PollDetector.suspend()`, which also drops
+the last result. After a fallback the engine therefore **holds** until a scan that started
+after the fallback has finished: an old result can neither pause nor resume the music. The
+`tick:` log line then reads `poll=none`, and Diagnostics shows *Poll detector: not in use*.
 
 ### What that costs in poll-only mode
 
@@ -377,6 +387,28 @@ poll for as long as the room is quiet, and poll cannot tell silence from sound �
 report a paused video as loud. A quiet room has to be a decision the tap is allowed to
 make.
 
+### When the tap runs, and what it does to idle sleep
+
+A running IOProc makes coreaudiod hold a `PreventUserIdleSystemSleep` assertion for the
+process, even when every sample is zero. In the field that kept a Mac awake for 180 hours
+with nothing playing. Two rules stop it:
+
+- **`allowIdleSleep()` sets `kAudioHardwarePropertySleepingIsAllowed` before the IOProc
+  starts**, on every build. The tap keeps its full callback rate and coreaudiod holds no
+  assertion for Sonar. The app that plays sound still holds its own. A failure is logged
+  and the build continues.
+- **The tap exists only while Auto-Pause is on.** The `enabled` setter in
+  `AutoPauseController` starts and stops it. `TapDetector.start()` opens the same bounded
+  hold that sleep/wake uses, so poll does not decide while the tap is built.
+
+The permissions pane needs a tap in one case while Auto-Pause is off: "Grant…". Creating a
+tap raises the system prompt, and real audio through it is the only proof of the grant until
+a relaunch. `SonarEngineHost.runTapForPermission()` runs one until it has that proof, the
+user refuses, or Auto-Pause is switched on. The proof is kept after the tap is released
+(`SonarPermissions.captureGrantProven`), or the switch would refuse to turn on again.
+
+To check: `pmset -g assertions` must show no `Created for PID: <Sonar's pid>` line.
+
 ### A log sentence is not a target
 
 `TapTargets.==` is hand-written to compare the four fields that decide what the tap
@@ -412,17 +444,17 @@ out a dropped buffer or a momentary dip (`Sonar/Engine/SonarEngineHost.swift:95`
 
 ```swift
 tapConfig.activeDuration = 0   // fusion owns the dwell
-tapConfig.gapTolerance = 0.15  // hysteresis only — not a second dwell
+tapConfig.gapTolerance = prefs.gapBridge  // "Bridge short gaps", 0.35 s by default
 ```
 
 With `activeDuration == 0`, `TapSmoother.sample` returns true on the *first* above-threshold
 sample (`TapDetector.swift:189`), and `gapTolerance` governs only decay — how long the
-signal stays active after the last loud sample. That is why the value is 0.15 and not the
-old 0.75: the gap tolerance used to double the resume latency on top of `quietDuration`.
+signal stays active after the last loud sample. It does not delay the resume: fusion counts
+`quietDuration` from the last loud sample, not from the end of the bridge.
 
 One consequence worth naming, because it is a product behaviour rather than a bug: a short
 sound now triggers a duck. A 0.3 s notification chime activates the tap immediately, holds
-for 0.15 s, then decays, and fusion waits 0.3 s before restoring — so the music stops for
+for 0.35 s, then decays, and fusion restores 0.3 s after the last sound — so the music stops for
 about half a second. Apple's own system sounds are the exception: with *Ignore Apple system
 sounds* on (the default), the process that plays them is left out of both the tap and the poll.
 
@@ -441,23 +473,55 @@ not meant to be. `scripts/system-sounds-smoke.py` checks all of this end to end.
 
 ### Measured end to end
 
-Measured with the end-to-end harness on macOS 27, timed **from the moment sound reaches the
-speakers**:
+Real sound, not reported state: a Core Audio tap on the other app and a tap on Spotify, timed
+from the first (or last) sample of the other sound. "Audible" means RMS above 0.0008 (about
+-62 dBFS). Medians, with the range in brackets. MacBook Pro M1 Pro (MacBookPro18,3), macOS 27.0
+(26A428), Spotify 1.3.6, December 2026:
 
-| Preset | To pause | To resume | Where the time goes |
+| Preset | Sonar | Other sound starts → Spotify silent | Other sound stops → Spotify audible |
 |---|---|---|---|
-| Instant | **~0.33 s** | **~0.32 s** | tap buffer + fusion's 0.1 s trigger dwell + AppleEvents |
-| Fade | **~3.3 s** | **~3.1 s** | 1 s trigger dwell + 2 s fade-out; 3 s quiet dwell + 2 s fade-in minus overlap |
+| Instant (2 runs of 8 cycles) | 0.1.8.1, timer only | **498 and 544 ms** (411-605) | **480 and 470 ms** (416-512) |
+| Instant (2 runs of 8 cycles) | 0.1.8.1, decisions follow the sound | **415 and 416 ms** (402-434) | **428 and 429 ms** (415-447) |
+| Fade (5 cycles) | 0.1.8.1, before the fade-in fix | **2883 ms** (2683-2955) | **3987 ms** (3963-4099) |
+| Fade (5 cycles) | 0.1.8.1 with the fade-in fix | **2794 ms** (2682-2997) | **3418 ms** (3269-3597) |
 
-The Fade figures are exactly the two things the mode is made of: a 1 s dwell before acting
-(`AutoPausePreset.swift:46`) plus a 2 s fade (`:59-61`). Nothing is hiding in them.
+An older version of this section gave about 0.33 s and 0.32 s for Instant. Those figures did not
+hold when the sound itself was measured.
 
-The harness's own reported numbers for the same Instant run are 478 ms to pause and 468 ms
-to resume (commit `4026573`). Those are larger, and deliberately: the harness times from
-`afplay` being launched, which includes process spawn, and it reports an upper bound
-together with its sampling quantum rather than implying precision it does not have
-(`scripts/autopause-smoke.sh:1206-1217`). Its budgets are 2000 ms and 3000 ms
-(`scripts/autopause-smoke.sh:72-73`).
+The Fade figures are the parts the mode is made of: a 1 s dwell and a 2 s fade-out, then a 3 s
+quiet dwell and the start of a 2 s fade-in.
+
+**Why the Fade return was late.** Spotify starts fast: with a constant volume its first sound
+comes about 50 ms after `play`. The delay was in Sonar's fade-in:
+
+- a fixed 0.2 s wait and a state read between `play` and the fade, with the volume still at 0;
+- a fade that started from 0. Spotify outputs digital zero at `sound volume` 10 and below, so
+  the first steps (3, 6 and 9 for a user volume of 60) made no sound at all.
+
+Sent directly to Spotify, that sequence was audible about 0.88 s after `play`. The fade-in now
+starts immediately after `play`, from volume 10, and is audible about 0.38 s after it. It is
+still a 2 s fade in small steps, it ends on the user's exact volume, and it checks its
+generation before every step.
+
+`scripts/autopause-smoke.sh` does **not** measure sound. It polls the `player state` that
+Spotify reports. "Paused" can come up to about 75 ms after the real silence, and "playing" up
+to about 90 ms before the real sound (the spread is in
+[`AUTOPAUSE-SMOKE-TEST.md`](AUTOPAUSE-SMOKE-TEST.md)). Its budgets are 2000 ms and 3000 ms.
+
+### Decisions follow the sound, not the timer
+
+The timer alone made the 0.1 s Instant trigger cost 0.1-0.2 s, because the loud streak
+started at the first tick that saw the sound. Now:
+
+- `AudioSignal.loudSince` carries the first loud block of the run, and `FusionState` counts
+  the trigger delay from it. An onset from before the last evaluation is not credited, so a
+  sound that was already playing when Auto-Pause is switched on still gets the full delay.
+- `TapDetector.onActivityChange` fires when the signal turns loud or quiet, never per block,
+  and the controller ticks then. It also sets one timer for the moment the delay ends.
+- The 0.1 s timer stays as the heartbeat: poll fallback, reconcile, and silence with no buffers.
+- The tap must hear at least 0.05 s of sound (`FusionState.minimumHeard`) before a pause,
+  or the trigger delay if that is shorter. This does not apply to the poll fallback. The
+  0.35 s gap bridge holds a single-block click active for longer than Instant's 0.1 s delay.
 
 ### The costs that were actually found
 
@@ -719,8 +783,8 @@ measuring the room rather than its own zeroes.
 ### The harness, and its numbers
 
 `scripts/autopause-smoke.sh` forces the Instant preset, plays a 1 kHz tone as "the other
-app", samples Spotify's player state throughout, and reports measured pause and resume
-latency against configurable budgets, with an `EXIT`/`INT`/`TERM` trap that always restores
+app", samples Spotify's reported player state throughout, and reports the time to "paused" and
+"playing" against configurable budgets, with an `EXIT`/`INT`/`TERM` trap that always restores
 Spotify and the preferences.
 
 Its own reported numbers for a passing Instant run (commit `4026573`):
@@ -729,8 +793,8 @@ Its own reported numbers for a passing Instant run (commit `4026573`):
 pause   478 ms      resume 468 ms      budgets 2000 ms / 3000 ms
 ```
 
-measured from `afplay` launch, sampled every 100 ms, reported as an upper bound with the
-sampling quantum printed beside it.
+measured from `afplay` launch, sampled every 100 ms, with the sampling quantum printed beside
+it. These are times of the state Spotify reports, not of sound (§4 gives the offset).
 
 ### The measurement traps, which are the real content of this section
 
@@ -771,13 +835,11 @@ decision loop, the streak boundaries, the metering maths including non-interleav
 buffers — which is what a tap actually delivers — the adapter's ownership rules, and the
 detector-preference contract.
 
-It has one honest hole, which is worth knowing before you trust a green run: the positive
-half of the tap contract — *a capturing tap takes the vote and poll cannot overrule it* —
-is not testable, because `AutoPauseController.tap` is the concrete `TapDetector?` and there
-is no way to inject a capturing fake (audit §5 rank 1, `AGENT-TESTS-REPORT.md` §3.7). Two
-tests are written and parked behind `#if TAP_FAKES` awaiting a `TapSignalSource` seam.
+That includes the positive half of the tap contract — *a capturing tap takes the vote and
+poll cannot overrule it*. `TapDetector.setStateForTesting` stands in for the live tap there,
+so a green run does not prove that a real tap delivers buffers.
 
-Two more caveats about the suite: `TapDetectorTests.swift:135-145` calls `TapDetector().start()`
+One more caveat about the suite: `TapDetectorTests.swift:135-145` calls `TapDetector().start()`
 unconditionally, so **every `swift test` run attempts a real tap build** — it may create and
 destroy a private aggregate device and may raise the screen-recording prompt. It should be
 env-gated like its two neighbours. And the shipped tests are the only thing standing between
@@ -816,10 +878,8 @@ Not fixed, not hidden, not rediscoverable as if new:
    main thread, but an IOProc that blocks can glitch the very output the tap aggregate is
    clocking. The real fix — an atomic counter plus a format snapshot taken at build time — is
    deliberately not attempted.
-9. **`gapTolerance` does not follow the user's resume delay.** It is a hard-coded 0.15 s
-   (`SonarEngineHost.swift:99`), so Instant's 0.3 s resume really costs about 0.45 s before
-   any AppleEvent. Deleting it would make the configured value mean what it says; it changes
-   the feel of the product, so it is a decision rather than a patch.
+9. **A gap bridge longer than the resume delay sets the earliest resume.** Instant resumes
+   after 0.3 s, but the 0.35 s bridge keeps the signal loud until it ends.
 10. **A short sound now ducks.** With the tap's own dwell at 0, a 0.3 s notification chime
     pauses the music for roughly half a second (§3). A product decision inherited from the
     latency fix, not an oversight.
@@ -842,7 +902,7 @@ Not fixed, not hidden, not rediscoverable as if new:
       dictionary form at creation (`TapDetector.swift:936-938`), which is the form verified
       to deliver ~90 buffers/s. The contract's line is obsolete.
     - `README.md` states gaps shorter than 750 ms inside a loud streak do not reset it. The
-      app sets `gapTolerance` to 0.15 (`SonarEngineHost.swift:99`).
+      app sets `gapTolerance` from "Bridge short gaps", 0.35 s by default.
     - `scripts/autopause-smoke.sh:58-63`, `:69` — `PRESET_THRESHOLD` defaults to 0.02 and the
       comment explains it as "what the app persists". `AutoPausePreferencesModel.apply` now
       writes `preset.threshold` (`AutoPausePreferencesModel.swift:155`), so picking Instant

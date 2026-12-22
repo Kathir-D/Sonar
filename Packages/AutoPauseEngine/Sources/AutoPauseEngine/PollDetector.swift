@@ -76,14 +76,16 @@ public enum PollRules {
     }
 }
 
-/// No-permission poll backend: `IsRunningOutput` scan on demand (~14 ms),
-/// 0 idle CPU. Wraps the ported `AudioDetector` with Sonar's exclusion and
+/// No-permission poll backend: `IsRunningOutput` scan on demand, no
+/// scan while suspended. Wraps the ported `AudioDetector` with Sonar's exclusion and
 /// filter rules and exposes the `HybridDetector` interface.
 public final class PollDetector: RefreshingDetector, @unchecked Sendable {
     public let name = "poll"
 
     private let lock = NSLock()
     private var _latest: AudioSignal?
+    /// Goes up on each `suspend()`, so a scan started before it cannot publish.
+    private var generation = 0
     private let tracker = AudioActivityTracker()
 
     /// User source-selection rules (task 8 prefs).
@@ -124,25 +126,14 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
 
     public func start() {
         tracker.start()
-        // Seed through `refresh()`, so the first scan lands on the scan queue.
-        //
-        // It used to run synchronously here, and `start()` is called by
-        // `AutoPauseController.start()` - which the app calls on the main thread
-        // at launch, before it has finished launching. The scan this comment
-        // above already warns can take *seconds* with a browser's worth of audio
-        // helpers, so the synchronous seed was a multi-second frozen menu bar
-        // on the user's first launch after login.
-        //
-        // The seed exists so the first tick does not read a false "all quiet",
-        // and losing it costs at most one tick: fusion sees quiet, which resolves
-        // to `restore()`, and the adapter ignores a restore it never earned
-        // because nothing was ducked yet.
-        refresh()
+        // No scan here: the first tick that needs one asks for it. A scan at
+        // launch would be left over when Auto-Pause is off or the tap decides.
     }
 
     public func stop() {
-        // Nothing to release: scans are on-demand, the tracker only holds
-        // Core Audio listeners for start-time bookkeeping.
+        // Scans are on-demand and the tracker only holds Core Audio listeners,
+        // so only the last result has to go: it says nothing about the next start.
+        suspend()
     }
 
     /// Currently audible external sources after exclusions + user filter.
@@ -152,10 +143,11 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
         return PollRules.filtered(found, selfPID: selfPID, filter: filter)
     }
 
-    /// One poll tick. Returns the most recent signal and schedules a refresh
-    /// when one is due. Never blocks the caller on CoreAudio.
+    /// One poll tick. Returns the most recent signal, or nil when there is
+    /// none, and schedules a scan when one is due. Never blocks the caller on
+    /// CoreAudio.
     @discardableResult
-    public func refresh() -> AudioSignal {
+    public func refresh() -> AudioSignal? {
         let now = Date()
         let due: Bool = scanLock.withLock {
             if scanInFlight { return false }
@@ -167,23 +159,33 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
             return true
         }
         if due {
+            let generation = lock.withLock { self.generation }
             scanQueue.async { [weak self] in
                 autoreleasepool {
                     guard let self else { return }
                     defer { self.scanLock.withLock { self.scanInFlight = false } }
-                    self.performScan()
+                    self.performScan(generation: generation)
                 }
             }
         }
-        return latestSignal ?? AudioSignal(isActive: false, rms: nil)
+        return latestSignal
     }
 
-    private func performScan() {
+    public func suspend() {
+        lock.withLock {
+            _latest = nil
+            generation += 1
+        }
+        // The next refresh scans at once instead of waiting out the spacing.
+        scanLock.withLock { lastScanAt = nil }
+    }
+
+    private func performScan(generation: Int) {
         let sources = activeSources()
         let signal = AudioSignal(isActive: !sources.isEmpty, rms: nil)
-        lock.lock()
-        _latest = signal
-        lock.unlock()
+        lock.withLock {
+            if generation == self.generation { _latest = signal }
+        }
     }
 }
 

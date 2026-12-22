@@ -16,12 +16,23 @@ public struct AudioSignal: Sendable, Equatable {
     /// measured from this moment, not from when the hold ran out, so the
     /// configured resume delay is the delay the user actually gets.
     public var lastLoudAt: Date?
+    /// When the current run of sound started, if the detector knows it. Short
+    /// gaps are bridged, so this is the first loud sample of the run. Fusion
+    /// counts the trigger delay from here, not from the tick that noticed it.
+    public var loudSince: Date?
 
-    public init(isActive: Bool, rms: Float? = nil, at: Date = Date(), lastLoudAt: Date? = nil) {
+    public init(
+        isActive: Bool,
+        rms: Float? = nil,
+        at: Date = Date(),
+        lastLoudAt: Date? = nil,
+        loudSince: Date? = nil
+    ) {
         self.isActive = isActive
         self.rms = rms
         self.at = at
         self.lastLoudAt = lastLoudAt
+        self.loudSince = loudSince
     }
 }
 
@@ -43,13 +54,18 @@ public protocol HybridDetector: Sendable {
     func stop()
 }
 
-/// A detector the engine can re-scan synchronously on its own tick.
+/// A detector the engine asks to re-scan on its own tick.
 ///
-/// The poll backend is polled this way (a cheap on-demand process scan). The
-/// tap backend pushes instead, so it stays on plain `HybridDetector`.
+/// The poll backend is polled this way, but only while the tap cannot decide:
+/// a process scan costs much more than the tap. The tap backend pushes instead,
+/// so it stays on plain `HybridDetector`.
 public protocol RefreshingDetector: HybridDetector {
-    /// Re-scan now, publish, and return the fresh signal.
-    func refresh() -> AudioSignal
+    /// Schedule a re-scan when one is due and return the last result, or nil
+    /// when no scan has finished since the start or the last `suspend()`.
+    func refresh() -> AudioSignal?
+    /// Drop the last result, and the result of a scan still running, because
+    /// nobody will refresh them for a while. Cheap, so it is safe every tick.
+    func suspend()
     /// User source-selection rules, applied while refreshing.
     var filter: SourceFilter { get set }
 }

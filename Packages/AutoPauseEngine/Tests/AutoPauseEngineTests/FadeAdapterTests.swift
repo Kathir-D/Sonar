@@ -170,3 +170,76 @@ private func instantAdapter(_ fake: FakeSpotifyControl) -> SpotifyFadeAdapter {
     #expect(SpotifyScript.setVolume(150).contains("100"))
     #expect(SpotifyScript.setVolume(-5).contains("0"))
 }
+
+// MARK: - The fade-in starts at once
+
+/// A fade-mode adapter that has already paused Spotify at `volume`.
+private func duckedFadeAdapter(_ fake: FakeSpotifyControl, volume: Int, fadeIn: TimeInterval) -> SpotifyFadeAdapter {
+    fake.currentVolume = volume
+    let adapter = SpotifyFadeAdapter(control: fake, mode: .fadeAndPause, fadeOutDuration: 0, fadeInDuration: fadeIn)
+    adapter.rereadDelay = 0
+    adapter.fadeStepInterval = 0.01
+    adapter.duckSync(source: "tap")
+    fake.resetCalls()
+    return adapter
+}
+
+@Test func fadeInDoesNotWaitAfterPlay() {
+    let fake = FakeSpotifyControl()
+    let adapter = duckedFadeAdapter(fake, volume: 60, fadeIn: 0.1)
+    // Far longer than the fade, so a settle wait after `play` cannot hide.
+    adapter.rereadDelay = 5
+    let start = Date()
+    adapter.restoreSync()
+    #expect(Date().timeIntervalSince(start) < 4)
+    #expect(fake.currentVolume == 60)
+}
+
+@Test func fadeInSkipsTheSilentVolumesAndStaysSmooth() throws {
+    let fake = FakeSpotifyControl()
+    let adapter = duckedFadeAdapter(fake, volume: 60, fadeIn: 0.2)
+    adapter.restoreSync()
+    let first = try #require(fake.volumesSet.first)
+    #expect(first > SpotifyFadeAdapter.silentVolume, "the first step is silent: \(fake.volumesSet)")
+    // No jump: from the silent range up, each step is one twentieth of the way.
+    let path = [SpotifyFadeAdapter.silentVolume] + fake.volumesSet
+    #expect(zip(path, path.dropFirst()).allSatisfy { (0...3).contains($1 - $0) }, "\(path)")
+    #expect(path.last == 60)
+}
+
+@Test(arguments: [0, 4, 10, 11])
+func fadeInNeverGoesAboveAQuietUserVolume(volume: Int) {
+    let fake = FakeSpotifyControl()
+    let adapter = duckedFadeAdapter(fake, volume: volume, fadeIn: 0.1)
+    adapter.restoreSync()
+    #expect(fake.volumesSet.allSatisfy { $0 <= volume }, "\(fake.volumesSet)")
+    #expect(fake.currentVolume == volume)
+    #expect(!adapter.isOwned)
+}
+
+@Test func aDuckRightAfterPlayStillWinsAndKeepsTheUsersVolume() {
+    // The duck lands on the first fade step, straight after `play`, while
+    // Spotify still reports "paused".
+    let fake = FakeSpotifyControl()
+    let adapter = duckedFadeAdapter(fake, volume: 60, fadeIn: 0.2)
+    adapter.rereadDelay = 0.3
+    let fired = Locked(false)
+    fake.volumeSetHook = { [weak adapter] _ in
+        guard fired.setOnce() else { return }
+        fake.state = .paused
+        let playingAt = Date().addingTimeInterval(0.05)
+        fake.rereadHook = {
+            guard Date() >= playingAt else { return }
+            fake.rereadHook = nil
+            fake.state = .playing
+        }
+        adapter?.duck(source: "tap")
+    }
+    adapter.restore()
+    adapter.waitUntilIdleForTesting()
+    #expect(fake.state == .paused)
+    #expect(fake.currentVolume == 0)
+    adapter.restoreSync()
+    #expect(fake.state == .playing)
+    #expect(fake.currentVolume == 60)
+}

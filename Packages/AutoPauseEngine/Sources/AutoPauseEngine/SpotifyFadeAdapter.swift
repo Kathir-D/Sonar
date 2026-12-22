@@ -36,7 +36,8 @@ public enum AdapterPhase: String, Sendable, Equatable {
 /// Contract:
 /// - Spotify matched only via `SpotifyControl` (bundle ID + player state).
 /// - All control calls happen on one private serial queue (never main).
-/// - 200 ms re-read after each play/pause command.
+/// - 200 ms settle after each play/pause command, except the play that starts
+///   a fade-in: that fade is its own settle time.
 /// - Resume-only-if-we-paused, same pid: `duck()` takes ownership only when
 ///   Spotify is playing; any manual pause/volume change, pid change, or Quit
 ///   relinquishes ownership (volume is preserved, never clobbered).
@@ -731,7 +732,7 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             setRestoreInProgress(true)
             defer { setRestoreInProgress(false) }
             if mode == .fadeAndPause {
-                fade(to: owned.volume ?? 100, over: fadeInDuration, generation: generation)
+                fadeIn(to: owned.volume ?? 100, generation: generation)
                 guard generation == currentGeneration() else {
                     handOverInterruptedRestore(volume: owned.volume)
                     return
@@ -766,13 +767,18 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             setRestoreInProgress(true)
             defer { setRestoreInProgress(false) }
             control.play()
-            reread()
+            let playedAt = Date()
+            // No wait here: Spotify is still at the ducked volume, so a wait
+            // is only added silence. The fade checks the generation before
+            // every step, so a duck that lands now still wins. With no fade
+            // there is no such time, so wait as Instant does.
+            fadeIn(to: owned.volume ?? 100, generation: generation)
+            if fadeInDuration <= 0 { settle() }
             guard generation == currentGeneration() else {
-                handOverInterruptedRestore(volume: owned.volume)
-                return
-            }
-            fade(to: owned.volume ?? 100, over: fadeInDuration, generation: generation)
-            guard generation == currentGeneration() else {
+                // Spotify can still report "paused" just after `play`. That
+                // duck would read it, put the full volume back and not pause.
+                let settleTime = rereadDelay - Date().timeIntervalSince(playedAt)
+                if settleTime > 0 { Thread.sleep(forTimeInterval: settleTime) }
                 handOverInterruptedRestore(volume: owned.volume)
                 return
             }
@@ -875,13 +881,24 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
         control.setVolume(value)
     }
 
+    /// The highest `sound volume` that is still silent. Spotify outputs digital
+    /// zero at 10 and below (measured, Spotify 1.3.6), so a fade-in from 0
+    /// spends its first steps on silence.
+    static let silentVolume = 10
+
+    /// Fade in over `fadeInDuration`, from the top of Spotify's silent range.
+    /// Never starts above the user's own volume.
+    private func fadeIn(to target: Int, generation: UInt64) {
+        fade(to: target, over: fadeInDuration, generation: generation, startAtLeast: min(Self.silentVolume, target))
+    }
+
     /// Linear fade in bounded ~0.1 s steps. Aborts on supersede (generation).
-    private func fade(to target: Int, over duration: TimeInterval, generation: UInt64) {
+    private func fade(to target: Int, over duration: TimeInterval, generation: UInt64, startAtLeast floor: Int = 0) {
         guard duration > 0 else {
             setVolumeSync(target, generation: generation)
             return
         }
-        let start = control.volume() ?? target
+        let start = max(control.volume() ?? floor, floor)
         let steps = max(1, Int(duration / fadeStepInterval))
         for i in 1...steps {
             guard generation == currentGeneration() else { return }
