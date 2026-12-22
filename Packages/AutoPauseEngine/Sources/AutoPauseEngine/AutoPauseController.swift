@@ -392,17 +392,6 @@ public final class AutoPauseController: @unchecked Sendable {
                 }
             }
             let tapIsLive = tapIsUsable && (tap?.captureIsAuthorized ?? true) && (tap?.isCapturing ?? false)
-            // Each scan makes coreaudiod work much harder than the tap does, so
-            // do not scan for a result that gets no vote. `suspend()` also drops
-            // the last result: after a fallback, poll decides only from a scan
-            // that started after the tap stopped being live.
-            let pollSignal: AudioSignal?
-            if tapIsLive {
-                poll.suspend()
-                pollSignal = nil
-            } else {
-                pollSignal = poll.refresh()
-            }
             // A tap that is mid-rebuild is not the same as a tap that is
             // unavailable, and `isCapturing` cannot tell them apart: it is false
             // for the whole second or two a build takes. Letting poll decide
@@ -420,6 +409,17 @@ public final class AutoPauseController: @unchecked Sendable {
             // seconds away, and the alternative is poll pausing the music for
             // every app that holds its output open.
             let tapIsRebuilding = !tapIsLive && ((tap?.isRebuilding ?? false) || capturePending)
+            // Each scan makes coreaudiod work much harder than the tap does, so
+            // do not scan for a result that gets no vote. `suspend()` also drops
+            // the last result: after a fallback, poll decides only from a scan
+            // that started after the tap stopped being live.
+            let pollSignal: AudioSignal?
+            if tapIsLive || tapIsRebuilding {
+                poll.suspend()
+                pollSignal = nil
+            } else {
+                pollSignal = poll.refresh()
+            }
             if tapIsLive, !tapHasAudibleSignal {
                 tapHasAudibleSignal = true
                 onEvent?(.tapVerified)

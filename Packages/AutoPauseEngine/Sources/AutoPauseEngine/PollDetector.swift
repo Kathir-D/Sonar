@@ -126,23 +126,14 @@ public final class PollDetector: RefreshingDetector, @unchecked Sendable {
 
     public func start() {
         tracker.start()
-        // Seed through `refresh()`, so the first scan lands on the scan queue.
-        //
-        // It used to run synchronously here, and `start()` is called by
-        // `AutoPauseController.start()` - which the app calls on the main thread
-        // at launch, before it has finished launching. The scan this comment
-        // above already warns can take *seconds* with a browser's worth of audio
-        // helpers, so the synchronous seed was a multi-second frozen menu bar
-        // on the user's first launch after login.
-        //
-        // The seed gives the engine a result sooner. Until it lands `refresh()`
-        // returns nil, and the engine holds.
-        refresh()
+        // No scan here: the first tick that needs one asks for it. A scan at
+        // launch would be left over when Auto-Pause is off or the tap decides.
     }
 
     public func stop() {
-        // Nothing to release: scans are on-demand, the tracker only holds
-        // Core Audio listeners for start-time bookkeeping.
+        // Scans are on-demand and the tracker only holds Core Audio listeners,
+        // so only the last result has to go: it says nothing about the next start.
+        suspend()
     }
 
     /// Currently audible external sources after exclusions + user filter.

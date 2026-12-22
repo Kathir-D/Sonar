@@ -709,7 +709,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
             self.tearDownTap()
             // The next start can be hours away. Sound heard before this stop
             // must not count as sound heard after it.
-            self.smoother = TapSmoother(config: self.config)
+            self.smoother = TapSmoother(config: self.smoother.config)
             self.publish(active: false, rms: 0)
             // On the queue, so a build that was still running cannot report
             // "active" after this.
@@ -1372,7 +1372,7 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
     /// Tell the HAL that this process's audio IO must not keep the Mac awake.
     ///
     /// Without this, coreaudiod holds a `PreventUserIdleSystemSleep` assertion
-    /// for Sonar while the tap runs, which is always, even in a silent room.
+    /// for Sonar for as long as the tap runs, even in a silent room.
     /// The app that plays the sound still holds its own assertion. The setting
     /// belongs to the process; it is set on each build because coreaudiod can
     /// restart. A failure only costs idle sleep, so the build continues.
@@ -1626,18 +1626,29 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         t.schedule(deadline: .now() + config.quietCheckInterval, repeating: config.quietCheckInterval)
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            let active = self.smoother.reevaluate(at: Date())
-            self.lock.lock()
-            let last = self._latest
-            self.lock.unlock()
-            if active != last.isActive {
-                self.publish(active: active, rms: last.rms ?? 0)
-            }
+            self.checkForSilence(at: Date())
             self.refreshCaptureAuthorization()
             self.reportCaptureHealth()
         }
         t.resume()
         timer = t
+    }
+
+    /// End a loud run when blocks stop arriving. While they arrive, each block
+    /// already decides. With a gap bridge of 0, the few milliseconds since the
+    /// last block would count as a gap and restart the trigger delay each time.
+    private func checkForSilence(at now: Date) {
+        lock.lock()
+        let last = _latest
+        lock.unlock()
+        guard now.timeIntervalSince(last.at) >= config.quietCheckInterval else { return }
+        let active = smoother.reevaluate(at: now)
+        if active != last.isActive { publish(active: active, rms: last.rms ?? 0) }
+    }
+
+    /// Test hook: one quiet-timer check.
+    func checkForSilenceForTesting(at now: Date) {
+        queue.sync { checkForSilence(at: now) }
     }
 
     /// Re-read the TCC grant every couple of seconds. The grant changes while

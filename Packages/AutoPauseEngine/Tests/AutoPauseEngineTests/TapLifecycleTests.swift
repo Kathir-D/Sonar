@@ -8,7 +8,7 @@ import Testing
 
 private func makeController(enabled: Bool) -> (AutoPauseController, Locked<[Bool]>) {
     let adapter = SpotifyFadeAdapter(control: FakeSpotifyControl(), mode: .instant)
-    let controller = AutoPauseController(poll: PollDetector(), tap: nil, adapter: adapter)
+    let controller = AutoPauseController(poll: RecordingPoll(), tap: nil, adapter: adapter)
     // No tick has to run for these tests.
     controller.tickInterval = 60
     controller.enabled = enabled

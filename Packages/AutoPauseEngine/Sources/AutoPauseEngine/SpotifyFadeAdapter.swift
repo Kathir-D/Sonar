@@ -767,11 +767,16 @@ public final class SpotifyFadeAdapter: @unchecked Sendable {
             setRestoreInProgress(true)
             defer { setRestoreInProgress(false) }
             control.play()
+            let playedAt = Date()
             // No wait here: Spotify is still at the ducked volume, so a wait
             // is only added silence. The fade checks the generation before
             // every step, so a duck that lands now still wins.
             fadeIn(to: owned.volume ?? 100, generation: generation)
             guard generation == currentGeneration() else {
+                // Spotify can still report "paused" just after `play`. That
+                // duck would read it, put the full volume back and not pause.
+                let settleTime = rereadDelay - Date().timeIntervalSince(playedAt)
+                if settleTime > 0 { Thread.sleep(forTimeInterval: settleTime) }
                 handOverInterruptedRestore(volume: owned.volume)
                 return
             }

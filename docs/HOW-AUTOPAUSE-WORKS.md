@@ -403,8 +403,8 @@ with nothing playing. Two rules stop it:
 
 The permissions pane needs a tap in one case while Auto-Pause is off: "Grant…". Creating a
 tap raises the system prompt, and real audio through it is the only proof of the grant until
-a relaunch. `SonarEngineHost.runTapForPermission()` runs one until it has that proof, for at
-most two minutes. The proof is kept after the tap is released
+a relaunch. `SonarEngineHost.runTapForPermission()` runs one until it has that proof, the
+user refuses, or Auto-Pause is switched on. The proof is kept after the tap is released
 (`SonarPermissions.captureGrantProven`), or the switch would refuse to turn on again.
 
 To check: `pmset -g assertions` must show no `Created for PID: <Sonar's pid>` line.
@@ -444,17 +444,17 @@ out a dropped buffer or a momentary dip (`Sonar/Engine/SonarEngineHost.swift:95`
 
 ```swift
 tapConfig.activeDuration = 0   // fusion owns the dwell
-tapConfig.gapTolerance = 0.15  // hysteresis only — not a second dwell
+tapConfig.gapTolerance = prefs.gapBridge  // "Bridge short gaps", 0.35 s by default
 ```
 
 With `activeDuration == 0`, `TapSmoother.sample` returns true on the *first* above-threshold
 sample (`TapDetector.swift:189`), and `gapTolerance` governs only decay — how long the
-signal stays active after the last loud sample. That is why the value is 0.15 and not the
-old 0.75: the gap tolerance used to double the resume latency on top of `quietDuration`.
+signal stays active after the last loud sample. It does not delay the resume: fusion counts
+`quietDuration` from the last loud sample, not from the end of the bridge.
 
 One consequence worth naming, because it is a product behaviour rather than a bug: a short
 sound now triggers a duck. A 0.3 s notification chime activates the tap immediately, holds
-for 0.15 s, then decays, and fusion waits 0.3 s before restoring — so the music stops for
+for 0.35 s, then decays, and fusion restores 0.3 s after the last sound — so the music stops for
 about half a second. Apple's own system sounds are the exception: with *Ignore Apple system
 sounds* on (the default), the process that plays them is left out of both the tap and the poll.
 
@@ -519,7 +519,8 @@ started at the first tick that saw the sound. Now:
 - `TapDetector.onActivityChange` fires when the signal turns loud or quiet, never per block,
   and the controller ticks then. It also sets one timer for the moment the delay ends.
 - The 0.1 s timer stays as the heartbeat: poll fallback, reconcile, and silence with no buffers.
-- The tap must hear at least 0.05 s of sound (`FusionState.minimumHeard`) before a pause. The
+- The tap must hear at least 0.05 s of sound (`FusionState.minimumHeard`) before a pause,
+  or the trigger delay if that is shorter. This does not apply to the poll fallback. The
   0.35 s gap bridge holds a single-block click active for longer than Instant's 0.1 s delay.
 
 ### The costs that were actually found
@@ -877,10 +878,8 @@ Not fixed, not hidden, not rediscoverable as if new:
    main thread, but an IOProc that blocks can glitch the very output the tap aggregate is
    clocking. The real fix — an atomic counter plus a format snapshot taken at build time — is
    deliberately not attempted.
-9. **`gapTolerance` does not follow the user's resume delay.** It is a hard-coded 0.15 s
-   (`SonarEngineHost.swift:99`), so Instant's 0.3 s resume really costs about 0.45 s before
-   any AppleEvent. Deleting it would make the configured value mean what it says; it changes
-   the feel of the product, so it is a decision rather than a patch.
+9. **A gap bridge longer than the resume delay sets the earliest resume.** Instant resumes
+   after 0.3 s, but the 0.35 s bridge keeps the signal loud until it ends.
 10. **A short sound now ducks.** With the tap's own dwell at 0, a 0.3 s notification chime
     pauses the music for roughly half a second (§3). A product decision inherited from the
     latency fix, not an oversight.
@@ -903,7 +902,7 @@ Not fixed, not hidden, not rediscoverable as if new:
       dictionary form at creation (`TapDetector.swift:936-938`), which is the form verified
       to deliver ~90 buffers/s. The contract's line is obsolete.
     - `README.md` states gaps shorter than 750 ms inside a loud streak do not reset it. The
-      app sets `gapTolerance` to 0.15 (`SonarEngineHost.swift:99`).
+      app sets `gapTolerance` from "Bridge short gaps", 0.35 s by default.
     - `scripts/autopause-smoke.sh:58-63`, `:69` — `PRESET_THRESHOLD` defaults to 0.02 and the
       comment explains it as "what the app persists". `AutoPausePreferencesModel.apply` now
       writes `preset.threshold` (`AutoPausePreferencesModel.swift:155`), so picking Instant

@@ -218,12 +218,22 @@ func fadeInNeverGoesAboveAQuietUserVolume(volume: Int) {
 }
 
 @Test func aDuckRightAfterPlayStillWinsAndKeepsTheUsersVolume() {
-    // The duck lands on the first fade step, straight after `play`.
+    // The duck lands on the first fade step, straight after `play`, while
+    // Spotify still reports "paused".
     let fake = FakeSpotifyControl()
     let adapter = duckedFadeAdapter(fake, volume: 60, fadeIn: 0.2)
+    adapter.rereadDelay = 0.3
     let fired = Locked(false)
     fake.volumeSetHook = { [weak adapter] _ in
-        if fired.setOnce() { adapter?.duck(source: "tap") }
+        guard fired.setOnce() else { return }
+        fake.state = .paused
+        let playingAt = Date().addingTimeInterval(0.05)
+        fake.rereadHook = {
+            guard Date() >= playingAt else { return }
+            fake.rereadHook = nil
+            fake.state = .playing
+        }
+        adapter?.duck(source: "tap")
     }
     adapter.restore()
     adapter.waitUntilIdleForTesting()

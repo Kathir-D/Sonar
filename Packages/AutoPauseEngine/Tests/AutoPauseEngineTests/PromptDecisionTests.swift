@@ -182,3 +182,15 @@ private struct Rig {
     #expect(rig.controller.isSuppressingDuckForTesting)
     #expect(!rig.spotify.calls.contains("pause"))
 }
+
+@Test func steadySoundStaysOneRunWithNoGapBridge() {
+    // The quiet timer fires between two blocks of a sound that has not stopped.
+    let tap = TapDetector(config: TapConfig(threshold: 0.01, activeDuration: 0, gapTolerance: 0))
+    let start = Date()
+    tap.feedForTesting(rms: 0.2, at: start)
+    tap.checkForSilenceForTesting(at: start.addingTimeInterval(0.01))
+    #expect(tap.latestSignal?.loudSince == start)
+    // Blocks that stop arriving still end the run.
+    tap.checkForSilenceForTesting(at: Date().addingTimeInterval(0.2))
+    #expect(tap.latestSignal?.isActive == false)
+}
