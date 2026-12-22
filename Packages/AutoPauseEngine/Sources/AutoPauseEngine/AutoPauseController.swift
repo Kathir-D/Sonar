@@ -404,7 +404,8 @@ public final class AutoPauseController: @unchecked Sendable {
             // which reads a browser holding the output as loud, so plugging in
             // AirPods (a rebuild) paused the music while the room was silent.
             // Holding is the only honest answer: there is no evidence either
-            // way, so no new episode starts and no resume is missed. When the
+            // way, so no new episode starts, and a resume waits its full delay
+            // again after the build. When the
             // build lands, the tap either captures (and takes the vote back) or
             // reports `.unavailable` (and `tapIsUsable` hands it to poll for
             // good).

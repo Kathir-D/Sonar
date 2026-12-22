@@ -885,13 +885,9 @@ public final class TapDetector: HybridDetector, @unchecked Sendable {
         } catch {
             onDiagnostic?("build failed (\(reason.rawValue)): \(error)")
             setStatus(.unavailable(reason: "\(reason.rawValue): \(error)"))
-            // A failed build has usually already started an async teardown, so
-            // ask for the rebuild to be re-run once that teardown lands instead
-            // of building on top of a device the HAL is still destroying.
-            if tearingDown {
-                rebuildPending = true
-                rebuildPendingForce = true
-            }
+            // Not again as soon as the teardown of this build ends: the engine
+            // holds during a build, so builds with no gap leave poll no time to
+            // decide. The retry waits, and does not build on a teardown.
             scheduleRetry()
         }
     }
